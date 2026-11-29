@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dashboard-tim-core",
+    "crates/dashboard-tim-infra",
+    "crates/dashboard-tim-ui",
+]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+version = "2.0.0"
+
+[workspace.dependencies]
+suite-platform = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "74ee28f4305cc36df420f9d058ebbf9c3f7089d3" }
+suite-ui = { git = "https://github.com/Cartaz/rust-suite-common.git", rev = "74ee28f4305cc36df420f9d058ebbf9c3f7089d3" }
+
+dashboard-tim-core = { path = "crates/dashboard-tim-core" }
+dashboard-tim-infra = { path = "crates/dashboard-tim-infra" }
+
+iced = { version = "0.13.1", default-features = false, features = ["tiny-skia", "tokio", "svg", "image", "advanced"] }
+tokio = { version = "1.43", default-features = false, features = ["rt", "rt-multi-thread", "time", "sync", "signal", "macros", "process", "net"] }
+tokio-util = "0.7"
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "deflate", "brotli", "json"] }
+rusqlite = "0.32"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+jiff = "0.2"
+csv = "1.3"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.9"
+resvg = "0.45"
+tiny-skia = "0.11.4"
+tempfile = "3.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

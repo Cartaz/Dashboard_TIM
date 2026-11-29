@@ -1,9 +1,4 @@
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-ui/qml/shaders/*.qsb
+target/
 *.db
 *.db-wal
 *.db-shm

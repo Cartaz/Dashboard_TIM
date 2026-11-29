@@ -1,7 +1,0 @@
-# Dipendenze runtime di Dashboard TIM
-# Solo i moduli Qt necessari: Essentials (Qt Quick, QML, Svg, Widgets)
-# e Addons (compilatore shader `pyside6-qsb` usato da install.sh).
-PySide6-Essentials>=6.8.0,<7.0.0
-PySide6-Addons>=6.8.0,<7.0.0
-requests>=2.31.0,<3.0.0
-playwright>=1.49.0,<2.0.0
