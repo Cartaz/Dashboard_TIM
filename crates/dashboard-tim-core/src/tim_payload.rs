@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::date_ranges::parse_iso_date;
-use crate::models::{DashboardError, DataMovement, RenewalEvent, SimLine};
+use crate::models::{DashboardError, DataMovement, RenewalDetection, RenewalEvent, SimLine};
 use crate::volume_parser::parse_volume_to_bytes;
 
 /// Parses `/api/v6/consistenze` response into `SimLine` entries, preserving exact prefix deduplication.
@@ -146,6 +146,8 @@ pub struct ParsedMovements {
     pub movements: Vec<DataMovement>,
     /// Rows dropped because their date or volume could not be read.
     pub skipped: usize,
+    /// Rows MyTIM announced but never sent.
+    pub missing: usize,
 }
 
 /// Normalizes raw DATI movement maps and assigns deterministic `occurrence_index`
@@ -225,6 +227,7 @@ pub fn parse_data_movements_payload(
     ParsedMovements {
         movements: parsed,
         skipped,
+        missing: 0,
     }
 }
 
@@ -265,13 +268,17 @@ pub fn parse_renewals_payload(
 
 /// Renewal day implied by the stored renewals, newest first.
 ///
-/// A line can renew several offers on different days (e.g. base plan and data add-on).
-/// When more than one offer renewed in the two months before the latest event the choice is
-/// the user's, so this returns `None`. A renewal on the last day of a short month is clamped,
-/// so the highest day seen for that offer wins.
-pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> Option<u8> {
-    let latest = newest_first.first()?;
-    let latest_date = parse_iso_date(&latest.event_date)?;
+/// A line can renew several offers (e.g. base plan and data add-on). When another offer renewed
+/// on a different day in the two months before the latest event, the choice is the user's. A
+/// renewal on the last day of a short month is clamped, so the highest day seen for that offer
+/// wins.
+pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> RenewalDetection {
+    let Some((latest, latest_date)) = newest_first
+        .first()
+        .and_then(|event| Some((event, parse_iso_date(&event.event_date)?)))
+    else {
+        return RenewalDetection::Unknown;
+    };
     let recent_from = latest_date
         .checked_sub(jiff::Span::new().days(62))
         .unwrap_or(latest_date);
@@ -282,12 +289,12 @@ pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> Option<u8> {
         };
         if event.description == latest.description {
             same_offer_max = same_offer_max.max(date.day());
-        } else if date >= recent_from {
-            return None;
+        } else if date >= recent_from && date.day() != latest_date.day() {
+            return RenewalDetection::Ambiguous;
         }
     }
     let clamped = latest_date.day() == latest_date.days_in_month();
-    Some(if clamped {
+    RenewalDetection::Day(if clamped {
         same_offer_max
     } else {
         latest_date.day()
@@ -454,13 +461,16 @@ mod tests {
     #[test]
     fn renewal_day_survives_february_and_stays_manual_with_two_offers() {
         let feb = [renewal("2027-02-28", "base"), renewal("2027-01-30", "base")];
-        assert_eq!(detect_renewal_day(&feb), Some(30));
+        assert_eq!(detect_renewal_day(&feb), RenewalDetection::Day(30));
 
         let moved = [renewal("2027-03-15", "base"), renewal("2027-01-30", "base")];
-        assert_eq!(detect_renewal_day(&moved), Some(15));
+        assert_eq!(detect_renewal_day(&moved), RenewalDetection::Day(15));
 
         let two = [renewal("2026-11-15", "giga"), renewal("2026-10-30", "base")];
-        assert_eq!(detect_renewal_day(&two), None);
-        assert_eq!(detect_renewal_day(&[]), None);
+        assert_eq!(detect_renewal_day(&two), RenewalDetection::Ambiguous);
+        assert_eq!(detect_renewal_day(&[]), RenewalDetection::Unknown);
+
+        let same_day = [renewal("2026-11-15", "giga"), renewal("2026-10-15", "base")];
+        assert_eq!(detect_renewal_day(&same_day), RenewalDetection::Day(15));
     }
 }

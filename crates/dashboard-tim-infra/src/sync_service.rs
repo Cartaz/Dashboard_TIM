@@ -150,6 +150,13 @@ where
                 storage.upsert_movements(&parsed.movements)?;
                 events_fetched += parsed.movements.len();
                 skipped += parsed.skipped;
+                if parsed.missing > 0 {
+                    warn!("Profilo {prof}: {} movimenti non ricevuti", parsed.missing);
+                    warnings.push(format!(
+                        "{label}: {} movimenti annunciati da TIM non ricevuti.",
+                        parsed.missing
+                    ));
+                }
             }
             // The most recent profile is the point of the sync; the older ones only fill history.
             Err(DashboardError::Api(msg)) if idx > 0 => {
@@ -172,7 +179,7 @@ where
             Err(other) => return Err(other),
         }
     }
-    let detected_renewal_day = detect_renewal_day(&storage.renewals(&msisdn)?);
+    let renewal = detect_renewal_day(&storage.renewals(&msisdn)?);
 
     storage.set_last_sync(
         &msisdn,
@@ -184,7 +191,7 @@ where
         msisdn,
         line_replaced,
         events_fetched,
-        detected_renewal_day,
+        renewal,
         warnings,
     })
 }

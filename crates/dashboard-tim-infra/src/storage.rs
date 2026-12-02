@@ -245,13 +245,21 @@ impl UsageStorage {
     }
 
     /// Last completed sync of a line (`DD/MM/YYYY HH:MM`), or the single value shared by all
-    /// lines that versions up to 2.0.0 stored.
+    /// lines that versions up to 2.0.0 stored, until any line has its own.
     pub fn last_sync(&self, msisdn: &str) -> Result<String, DashboardError> {
-        let own = self.get_metadata(&format!("last_sync_at:{msisdn}"))?;
-        match own {
-            Some(value) => Ok(value),
-            None => Ok(self.get_metadata("last_sync_at")?.unwrap_or_default()),
-        }
+        let conn = self.lock_conn()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM sync_metadata
+                 WHERE key = 'last_sync_at:' || ?1
+                    OR (key = 'last_sync_at' AND NOT EXISTS (
+                        SELECT 1 FROM sync_metadata WHERE key LIKE 'last_sync_at:%'))",
+                params![msisdn],
+                |row| row.get(0),
+            )
+            .optional()
+            .db()?;
+        Ok(value.unwrap_or_default())
     }
 
     fn set_metadata(&self, key: &str, value: &str) -> Result<(), DashboardError> {
@@ -263,17 +271,6 @@ impl UsageStorage {
         )
         .db()?;
         Ok(())
-    }
-
-    fn get_metadata(&self, key: &str) -> Result<Option<String>, DashboardError> {
-        let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT value FROM sync_metadata WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .db()
     }
 
     pub fn count_movements(&self, msisdn: &str) -> Result<u64, DashboardError> {

@@ -21,12 +21,16 @@ fn app(settings: AppSettings) -> (DashboardTimApp, TempDir) {
 }
 
 fn store_one_block(app: &mut DashboardTimApp) {
-    let today = format_date_iso(Zoned::now().date());
+    store_block_on(app, Zoned::now().date());
+}
+
+fn store_block_on(app: &mut DashboardTimApp, day: Date) {
+    let iso = format_date_iso(day);
     app.storage
         .upsert_movements(&[DataMovement {
             msisdn: LINE.into(),
-            event_datetime: format!("{today}T00:00:01"),
-            event_date: today,
+            event_datetime: format!("{iso}T00:00:01"),
+            event_date: iso,
             volume_raw: "192.00 MB".into(),
             volume_bytes: 192 * TimDefaults::BYTES_PER_MB,
             description: "Traff. dati".into(),
@@ -38,12 +42,12 @@ fn store_one_block(app: &mut DashboardTimApp) {
     app.refresh_from_storage();
 }
 
-fn synced(line_replaced: bool, day: Option<u8>) -> Message {
+fn synced(line_replaced: bool, renewal: RenewalDetection) -> Message {
     Message::SyncCompleted(Ok(SyncResult {
         msisdn: LINE.into(),
         line_replaced,
         events_fetched: 1,
-        detected_renewal_day: day,
+        renewal,
         warnings: Vec::new(),
     }))
 }
@@ -59,7 +63,7 @@ fn settings_saved_while_syncing_survive_the_sync() {
     let _ = app.update(Message::OpenSettings);
     let _ = app.update(Message::DraftLimitChanged("300".into()));
     let _ = app.update(Message::SaveSettingsModal);
-    let _ = app.update(synced(false, Some(20)));
+    let _ = app.update(synced(false, RenewalDetection::Day(20)));
 
     assert_eq!(app.settings.monthly_limit_gb, 300.0);
     assert_eq!(app.settings.renewal_day, 20);
@@ -74,7 +78,7 @@ fn manual_renewal_day_is_never_replaced() {
         ..Default::default()
     });
     let _ = app.start_sync_task(false);
-    let _ = app.update(synced(false, Some(30)));
+    let _ = app.update(synced(false, RenewalDetection::Day(30)));
     assert_eq!(app.settings.renewal_day, 15);
 }
 
@@ -168,7 +172,7 @@ fn partial_and_cancelled_syncs_are_not_reported_as_complete() {
         msisdn: LINE.into(),
         line_replaced: false,
         events_fetched: 1,
-        detected_renewal_day: None,
+        renewal: RenewalDetection::Unknown,
         warnings: vec!["Due mesi fa: errore".into()],
     })));
     assert_eq!(toast_title(&app), "Sincronizzazione parziale");
@@ -182,6 +186,39 @@ fn unreadable_archive_is_shown_to_the_user() {
     let (mut app, _dir) = app(AppSettings::default());
     let broken = rusqlite::Connection::open(app.paths.database_file()).unwrap();
     broken.execute_batch("DROP TABLE data_movements").unwrap();
+    app.summary.total_bytes = 1;
     app.refresh_from_storage();
     assert!(app.storage_error.is_some());
+    assert_eq!(app.summary.total_bytes, 0);
+}
+
+#[test]
+fn saving_an_open_modal_keeps_what_the_sync_detected() {
+    let (mut app, _dir) = app(AppSettings::default());
+    app.settings.active_msisdn.clear();
+    app.refresh_from_storage();
+    let _ = app.start_sync_task(true);
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(synced(true, RenewalDetection::Day(15)));
+    let _ = app.update(Message::DraftLimitChanged("300".into()));
+    let _ = app.update(Message::SaveSettingsModal);
+    assert_eq!(app.settings.active_msisdn, LINE);
+    assert_eq!(app.settings.renewal_day, 15);
+    assert_eq!(app.settings.monthly_limit_gb, 300.0);
+}
+
+#[test]
+fn interrupted_first_sync_covers_only_the_stored_days() {
+    let (mut app, _dir) = app(AppSettings::default());
+    let last = Zoned::now().date().yesterday().unwrap();
+    store_block_on(&mut app, last);
+    assert_eq!(app.summary.data_through, last);
+}
+
+#[test]
+fn quitting_lets_the_running_sync_stop_first() {
+    let (mut app, _dir) = app(AppSettings::default());
+    let _ = app.start_sync_task(false);
+    let _ = app.update(Message::QuitApp);
+    assert!(app.quitting && app.sync_cancel.is_cancelled());
 }

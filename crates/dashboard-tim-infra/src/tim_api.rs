@@ -14,7 +14,7 @@ use reqwest::header::{
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 const MAX_PAGES: u32 = 50;
 
@@ -212,8 +212,8 @@ impl TimApiClient {
         .await
     }
 
-    /// Downloads every DATI movement of a profile. Never returns a truncated list: a page that
-    /// fails, repeats or exceeds the page limit is an error.
+    /// Downloads every DATI movement of a profile. A page that fails, repeats, comes back empty
+    /// too early or exceeds the page limit is an error.
     pub async fn get_data_movements(
         &self,
         msisdn: &str,
@@ -265,7 +265,12 @@ impl TimApiClient {
                     "MyTIM ha ripetuto la stessa pagina di movimenti.".to_string(),
                 ));
             }
-            let finished = current_page >= page.total_pages || page.details.is_empty();
+            let finished = current_page >= page.total_pages;
+            if page.details.is_empty() && !finished {
+                return Err(DashboardError::Api(
+                    "MyTIM ha interrotto l'elenco dei movimenti.".to_string(),
+                ));
+            }
             next_flag = "Y".to_string();
             last_id = page.last_event_id;
             last_cdr_key = page.last_event_cdr_key;
@@ -286,13 +291,10 @@ impl TimApiClient {
         for payload in &pages {
             raw_details.extend(extract_dati_page(payload)?.details);
         }
-        if raw_details.len() < dati_events {
-            warn!(
-                "Profilo {prof}: ricevuti {} movimenti su {dati_events} annunciati",
-                raw_details.len()
-            );
-        }
-        Ok(parse_data_movements_payload(msisdn, &raw_details, prof))
+        Ok(ParsedMovements {
+            missing: dati_events.saturating_sub(raw_details.len()),
+            ..parse_data_movements_payload(msisdn, &raw_details, prof)
+        })
     }
 
     pub async fn get_renewals(

@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use dashboard_tim_core::models::{DashboardError, SyncResult};
+use dashboard_tim_core::models::{DashboardError, RenewalDetection, SyncResult};
 use dashboard_tim_infra::paths::AppPaths;
 use dashboard_tim_infra::session::load_saved_session;
 use dashboard_tim_infra::storage::UsageStorage;
@@ -99,7 +99,7 @@ async fn complete_sync_stores_data_and_never_writes_settings() {
     assert_eq!(result.msisdn, LINE);
     assert!(result.line_replaced);
     assert_eq!(result.events_fetched, 2);
-    assert_eq!(result.detected_renewal_day, Some(15));
+    assert_eq!(result.renewal, RenewalDetection::Day(15));
     assert!(result.warnings.is_empty());
     assert_eq!(run.storage.count_movements(LINE).unwrap(), 2);
     assert!(!run.storage.last_sync(LINE).unwrap().is_empty());
@@ -122,6 +122,20 @@ async fn error_on_second_page_stores_nothing_of_that_profile() {
     let run = sync(vec![lines(), aggr(2), page(2, "10:00:00", "1 MB"), ko()]).await;
     assert!(matches!(run.result, Err(DashboardError::Api(_))));
     assert_eq!(run.storage.count_movements(LINE).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn announced_movements_that_never_arrive_are_reported() {
+    let none = || vec![empty(), empty(), empty(), empty()];
+    let mut missing = vec![lines(), aggr(500), page(1, "10:00:00", "1 MB")];
+    missing.extend(none());
+    let run = sync(missing).await;
+    assert_eq!(run.result.unwrap().warnings.len(), 1);
+
+    let mut cut_short = vec![lines(), aggr(2), page(2, "10:00:00", "1 MB"), empty()];
+    cut_short[3]["totalPages"] = json!(3);
+    let run = sync(cut_short).await;
+    assert!(matches!(run.result, Err(DashboardError::Api(_))));
 }
 
 #[tokio::test]

@@ -18,6 +18,10 @@ use tracing::{info, warn};
 
 use crate::session::{load_saved_session, save_session};
 
+/// How long the interactive login ignores the token the API just refused, so MyTIM can replace
+/// it. Past this, MyTIM really is serving that token and the API error must surface.
+const REJECTED_TOKEN_GRACE: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Deserialize)]
 struct CdpTarget {
     #[serde(default)]
@@ -253,6 +257,7 @@ impl TimBrowserAuth {
 
         let list_url = format!("http://127.0.0.1:{port}/json/list");
         let mut saw_page = false;
+        let started = Instant::now();
 
         while Instant::now() < deadline {
             if let Ok(Some(_)) = child.try_wait() {
@@ -286,7 +291,8 @@ impl TimBrowserAuth {
                         && !page.url.contains("login-token")
                         && !page.ws_url.is_empty()
                         && let Some(token) = self.fetch_auth_token(&page.ws_url).await
-                        && Some(token.as_str()) != rejected_token
+                        && (Some(token.as_str()) != rejected_token
+                            || (!silent && started.elapsed() > REJECTED_TOKEN_GRACE))
                     {
                         let prev = load_saved_session(&self.session_path);
                         let session = SavedSession {

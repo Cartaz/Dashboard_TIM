@@ -193,6 +193,7 @@ fn version_1_database_opens_with_its_data() {
         .set_last_sync("3330000000", "02/12/2026 09:00")
         .unwrap();
     assert_eq!(storage.last_sync("3330000000").unwrap(), "02/12/2026 09:00");
+    assert_eq!(storage.last_sync("3331111111").unwrap(), "");
 }
 
 #[test]

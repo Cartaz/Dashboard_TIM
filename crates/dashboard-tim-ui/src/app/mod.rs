@@ -17,7 +17,7 @@ use dashboard_tim_core::date_ranges::{
 };
 use dashboard_tim_core::models::{
     AppSettings, ChartPoint, DailyRowItem, DashboardError, PeriodPhase, PeriodSummary, PresetMode,
-    SimLine, SortMode, SyncResult,
+    RenewalDetection, SimLine, SortMode, SyncResult,
 };
 use dashboard_tim_core::summary::{
     build_chart_points, build_daily_row_items, build_period_summary_from_map,
@@ -169,6 +169,7 @@ pub struct DashboardTimApp {
     sync_status_text: String,
     sync_cancel: CancellationToken,
     sync_msisdn: String,
+    quitting: bool,
 
     // Modal & toast
     settings_open: bool,
@@ -244,6 +245,7 @@ impl DashboardTimApp {
             sync_status_text: String::new(),
             sync_cancel: CancellationToken::new(),
             sync_msisdn: String::new(),
+            quitting: false,
             settings_open: false,
             confirm_clear: false,
             draft,
@@ -323,6 +325,20 @@ impl DashboardTimApp {
             Ok(()) => None,
             Err(err) => {
                 error!("Lettura archivio non riuscita: {err}");
+                // Nothing from the previous line or period may stay under the new label.
+                self.has_data = false;
+                self.total_movements_count = 0;
+                self.data_bounds = (None, None);
+                self.last_sync_at.clear();
+                self.last_renewal_label.clear();
+                self.summary = build_period_summary_from_map(
+                    self.start_date,
+                    self.end_date,
+                    self.period_limit_gb(),
+                    &Default::default(),
+                    Zoned::now().date(),
+                    None,
+                );
                 Some(format!("Errore archivio: {err}"))
             }
         };
@@ -343,14 +359,16 @@ impl DashboardTimApp {
             }
             None => String::new(),
         };
+        // An interrupted first sync stores movements without a sync date.
         let last_sync = self.last_sync_at.get(..10).and_then(parse_user_date);
+        let covered_to = last_sync.or(self.data_bounds.1);
         self.summary = self.storage.build_period_summary(
             &self.msisdn,
             self.start_date,
             self.end_date,
             self.period_limit_gb(),
             Zoned::now().date(),
-            last_sync,
+            covered_to,
         )?;
         Ok(())
     }
@@ -467,7 +485,7 @@ impl DashboardTimApp {
         if result.line_replaced && self.msisdn == self.sync_msisdn {
             updated.active_msisdn = result.msisdn.clone();
         }
-        if let Some(day) = result.detected_renewal_day
+        if let RenewalDetection::Day(day) = result.renewal
             && updated.auto_detect_renewal_day
             && (updated.active_msisdn == result.msisdn || self.msisdn == result.msisdn)
         {
@@ -475,6 +493,13 @@ impl DashboardTimApp {
         }
         if updated == self.settings {
             return Ok(());
+        }
+        // An open settings modal must not write the old values back, unless the user typed them.
+        if self.draft.renewal_text == self.settings.renewal_day.to_string() {
+            self.draft.renewal_text = updated.renewal_day.to_string();
+        }
+        if self.draft.active_msisdn == self.msisdn {
+            self.draft.active_msisdn = updated.active_msisdn.clone();
         }
         self.settings = updated;
         save_settings(&self.settings, &self.paths.settings_file())
@@ -611,6 +636,9 @@ impl DashboardTimApp {
             Message::SyncCompleted(outcome) => {
                 self.syncing = false;
                 self.sync_status_text.clear();
+                if self.quitting {
+                    return iced::exit();
+                }
                 let saved = match &outcome {
                     Ok(result) => self.apply_sync_result(result),
                     Err(_) => Ok(()),
@@ -632,15 +660,21 @@ impl DashboardTimApp {
                         result.warnings.join(" "),
                         true,
                     ),
-                    (Ok(result), Ok(())) => self.show_toast(
-                        "Sincronizzazione completata",
-                        format!(
+                    (Ok(result), Ok(())) => {
+                        let mut text = format!(
                             "{} blocchi TIM elaborati per {}.",
                             result.events_fetched,
                             format_msisdn(&result.msisdn)
-                        ),
-                        false,
-                    ),
+                        );
+                        if self.settings.auto_detect_renewal_day
+                            && result.renewal == RenewalDetection::Ambiguous
+                        {
+                            text.push_str(
+                                " Più offerte con rinnovi diversi: imposta il giorno a mano.",
+                            );
+                        }
+                        self.show_toast("Sincronizzazione completata", text, false)
+                    }
                 }
             }
             Message::ExportCsv => {
@@ -835,7 +869,16 @@ impl DashboardTimApp {
             Message::CloseRequested | Message::SignalQuit | Message::QuitApp => {
                 self.sync_cancel.cancel();
                 self.persist_geometry_now();
-                iced::exit()
+                if !self.syncing || self.quitting {
+                    return iced::exit();
+                }
+                // Let the cancelled sync close Chromium cleanly; quitting again skips the wait.
+                self.quitting = true;
+                self.sync_status_text = "Chiusura in corso…".to_string();
+                Task::perform(
+                    async { tokio::time::sleep(Duration::from_secs(8)).await },
+                    |()| Message::QuitApp,
+                )
             }
             Message::ShortcutEscape => {
                 if self.settings_open {

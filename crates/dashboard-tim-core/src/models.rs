@@ -103,7 +103,8 @@ pub struct PeriodSummary {
     /// Days of the period covered by downloaded data.
     pub elapsed_days: i32,
     pub total_days: i32,
-    /// Days left after `data_through`; at least 1 while the period is running.
+    /// Days left after `data_through` (after yesterday when nothing in the period was
+    /// downloaded yet); at least 1 while the period is running.
     pub remaining_days: i32,
     pub peak_day: Option<DailyUsage>,
 }
@@ -161,13 +162,21 @@ impl PeriodSummary {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalDetection {
+    Unknown,
+    Day(u8),
+    /// Several offers renew on different days: the choice is the user's.
+    Ambiguous,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncResult {
     pub msisdn: String,
     /// The line requested by the settings was missing, so `msisdn` was picked instead.
     pub line_replaced: bool,
     pub events_fetched: usize,
-    pub detected_renewal_day: Option<u8>,
+    pub renewal: RenewalDetection,
     /// Non-fatal problems the user must know about (partial downloads, unreadable rows).
     pub warnings: Vec<String>,
 }

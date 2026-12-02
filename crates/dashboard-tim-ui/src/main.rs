@@ -62,8 +62,10 @@ fn iced_settings() -> iced::Settings {
 
 fn prepare(paths: &AppPaths) -> Result<(FileLock, UsageStorage), DashboardError> {
     paths.ensure_user_dirs()?;
-    logging::init(&paths.log_file())?;
     let lock = paths.lock_instance()?;
+    if let Err(err) = logging::init(&paths.log_file()) {
+        eprintln!("Log su file non disponibile: {err}");
+    }
     let database = paths.database_file();
     let storage = UsageStorage::open(&database).map_err(|e| {
         DashboardError::Storage(format!(

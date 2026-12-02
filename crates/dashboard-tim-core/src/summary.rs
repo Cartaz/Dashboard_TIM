@@ -54,6 +54,7 @@ pub fn build_period_summary_from_map(
     };
     let remaining_days = match phase {
         PeriodPhase::Past => 0,
+        PeriodPhase::Current if elapsed_days == 0 => days_inclusive(today, end_date),
         PeriodPhase::Current => (total_days - elapsed_days).max(1),
         PeriodPhase::Future => total_days,
     };
@@ -322,6 +323,6 @@ mod tests {
     #[test]
     fn cycle_never_synced_has_no_elapsed_days() {
         let s = cycle(d(2026, 11, 20), Some(d(2026, 11, 10)));
-        assert_eq!((s.elapsed_days, s.remaining_days), (0, 30));
+        assert_eq!((s.elapsed_days, s.remaining_days), (0, 25));
     }
 }
