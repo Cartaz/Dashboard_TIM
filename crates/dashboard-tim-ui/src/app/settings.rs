@@ -312,7 +312,7 @@ impl DashboardTimApp {
                         },
                     ),
                     neu_button(
-                        if self.confirm_clear {
+                        if self.confirm_clear.is_some() {
                             "Conferma"
                         } else {
                             "Svuota archivio"

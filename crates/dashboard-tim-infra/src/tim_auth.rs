@@ -19,7 +19,7 @@ use tracing::{info, warn};
 use crate::session::{load_saved_session, save_session};
 
 /// How long the interactive login ignores the token the API just refused, so MyTIM can replace
-/// it. Past this, MyTIM really is serving that token and the API error must surface.
+/// it, counted from when a logged-in page first shows it. Past this, MyTIM really is serving that token and the API error must surface.
 const REJECTED_TOKEN_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Deserialize)]
@@ -257,7 +257,7 @@ impl TimBrowserAuth {
 
         let list_url = format!("http://127.0.0.1:{port}/json/list");
         let mut saw_page = false;
-        let started = Instant::now();
+        let mut rejected_since = None;
 
         while Instant::now() < deadline {
             if let Ok(Some(_)) = child.try_wait() {
@@ -280,6 +280,13 @@ impl TimBrowserAuth {
                     ));
                 }
 
+                if page_targets
+                    .iter()
+                    .any(|page| page.url.contains("authorize/login"))
+                {
+                    rejected_since = None;
+                }
+
                 for page in page_targets {
                     if silent && page.url.contains("authorize/login") {
                         info!("Sessione SSO MyTIM scaduta: serve accesso manuale");
@@ -291,9 +298,13 @@ impl TimBrowserAuth {
                         && !page.url.contains("login-token")
                         && !page.ws_url.is_empty()
                         && let Some(token) = self.fetch_auth_token(&page.ws_url).await
-                        && (Some(token.as_str()) != rejected_token
-                            || (!silent && started.elapsed() > REJECTED_TOKEN_GRACE))
                     {
+                        if Some(token.as_str()) == rejected_token {
+                            let since = *rejected_since.get_or_insert_with(Instant::now);
+                            if silent || since.elapsed() < REJECTED_TOKEN_GRACE {
+                                continue;
+                            }
+                        }
                         let prev = load_saved_session(&self.session_path);
                         let session = SavedSession {
                             auth_token: token,

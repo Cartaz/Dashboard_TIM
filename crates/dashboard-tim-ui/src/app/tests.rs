@@ -83,15 +83,20 @@ fn manual_renewal_day_is_never_replaced() {
 }
 
 #[test]
-fn clearing_needs_two_clicks_in_a_row_and_leaves_a_backup() {
+fn clearing_needs_a_deliberate_second_click_and_leaves_a_backup() {
     let (mut app, _dir) = app(AppSettings::default());
     store_one_block(&mut app);
 
     let _ = app.update(Message::ClearArchive);
+    let _ = app.update(Message::ClearArchive);
+    assert!(app.has_data, "a double click must not clear");
+    std::thread::sleep(CONFIRM_DELAY);
     let _ = app.update(Message::NoOp);
     let _ = app.update(Message::ClearArchive);
     assert!(app.has_data, "an interrupted confirmation must not clear");
 
+    std::thread::sleep(CONFIRM_DELAY);
+    let _ = app.update(Message::DismissToast(0));
     let _ = app.update(Message::ClearArchive);
     assert!(!app.has_data);
     let backups: Vec<_> = std::fs::read_dir(app.paths.backups_dir())
@@ -109,6 +114,7 @@ fn archive_is_kept_when_the_backup_fails() {
     store_one_block(&mut app);
     std::fs::remove_dir(app.paths.backups_dir()).unwrap();
     let _ = app.update(Message::ClearArchive);
+    std::thread::sleep(CONFIRM_DELAY);
     let _ = app.update(Message::ClearArchive);
     assert!(app.has_data);
     assert_eq!(toast_title(&app), "Svuotamento non riuscito");
@@ -208,10 +214,15 @@ fn saving_an_open_modal_keeps_what_the_sync_detected() {
 }
 
 #[test]
-fn interrupted_first_sync_covers_only_the_stored_days() {
+fn interrupted_sync_covers_exactly_the_stored_days() {
     let (mut app, _dir) = app(AppSettings::default());
     let last = Zoned::now().date().yesterday().unwrap();
     store_block_on(&mut app, last);
+    assert_eq!(app.summary.data_through, last);
+
+    // A later sync that stops halfway leaves an older sync date next to newer movements.
+    app.storage.set_last_sync(LINE, "01/01/2026 10:00").unwrap();
+    app.refresh_from_storage();
     assert_eq!(app.summary.data_through, last);
 }
 

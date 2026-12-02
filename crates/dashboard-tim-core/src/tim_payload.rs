@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use jiff::civil::Date;
 use serde_json::Value;
 
 use crate::date_ranges::parse_iso_date;
@@ -266,6 +267,12 @@ pub fn parse_renewals_payload(
     Ok(renewals)
 }
 
+/// Same day of the month, allowing for one of the two being clamped to a shorter month.
+fn same_renewal_day(a: Date, b: Date) -> bool {
+    let clamped_to = |day: i8, other: Date| day.min(other.days_in_month()) == other.day();
+    clamped_to(a.day(), b) || clamped_to(b.day(), a)
+}
+
 /// Renewal day implied by the stored renewals, newest first.
 ///
 /// A line can renew several offers (e.g. base plan and data add-on). When another offer renewed
@@ -289,7 +296,7 @@ pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> RenewalDetection {
         };
         if event.description == latest.description {
             same_offer_max = same_offer_max.max(date.day());
-        } else if date >= recent_from && date.day() != latest_date.day() {
+        } else if date >= recent_from && !same_renewal_day(date, latest_date) {
             return RenewalDetection::Ambiguous;
         }
     }
@@ -472,5 +479,13 @@ mod tests {
 
         let same_day = [renewal("2026-11-15", "giga"), renewal("2026-10-15", "base")];
         assert_eq!(detect_renewal_day(&same_day), RenewalDetection::Day(15));
+
+        let same_day_feb = [
+            renewal("2027-02-28", "base"),
+            renewal("2027-02-28", "giga"),
+            renewal("2027-01-30", "giga"),
+            renewal("2027-01-30", "base"),
+        ];
+        assert_eq!(detect_renewal_day(&same_day_feb), RenewalDetection::Day(30));
     }
 }

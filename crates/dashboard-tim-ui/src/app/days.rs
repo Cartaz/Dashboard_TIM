@@ -285,7 +285,7 @@ impl DashboardTimApp {
                 .font(Palette::FONT_REGULAR)
                 .color(Palette::TEXT_MUTED),
         )
-        .width(Length::Fixed(94.0))
+        .width(Length::Fixed(self.px(98.0)))
         .align_x(Alignment::End);
 
         let vol_color = if item.ratio > 0.0 {

@@ -8,7 +8,7 @@ mod settings;
 mod tests;
 mod view;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashboard_tim_core::constants::{AppMeta, TimDefaults, UIConstraints};
 use dashboard_tim_core::date_ranges::{
@@ -35,6 +35,8 @@ use jiff::Zoned;
 use jiff::civil::Date;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
+
+const CONFIRM_DELAY: Duration = Duration::from_millis(600);
 
 pub const APP_ICON_SVG: &[u8] = include_bytes!("../../../../assets/icons/dashboard-tim.svg");
 
@@ -173,7 +175,8 @@ pub struct DashboardTimApp {
 
     // Modal & toast
     settings_open: bool,
-    confirm_clear: bool,
+    /// When "Svuota archivio" was first clicked, while it waits for the confirming click.
+    confirm_clear: Option<Instant>,
     draft: SettingsDraft,
     toast: Option<ToastState>,
     toast_seq: u64,
@@ -247,7 +250,7 @@ impl DashboardTimApp {
             sync_msisdn: String::new(),
             quitting: false,
             settings_open: false,
-            confirm_clear: false,
+            confirm_clear: None,
             draft,
             toast: None,
             toast_seq: 0,
@@ -346,6 +349,7 @@ impl DashboardTimApp {
     }
 
     fn load_from_storage(&mut self) -> Result<(), DashboardError> {
+        self.msisdn = self.resolve_msisdn();
         self.sim_lines = self.storage.list_sim_lines()?;
         self.msisdn = self.resolve_msisdn();
         self.last_sync_at = self.storage.last_sync(&self.msisdn)?;
@@ -359,9 +363,9 @@ impl DashboardTimApp {
             }
             None => String::new(),
         };
-        // An interrupted first sync stores movements without a sync date.
+        // An interrupted sync stores movements without updating the sync date.
         let last_sync = self.last_sync_at.get(..10).and_then(parse_user_date);
-        let covered_to = last_sync.or(self.data_bounds.1);
+        let covered_to = last_sync.max(self.data_bounds.1);
         self.summary = self.storage.build_period_summary(
             &self.msisdn,
             self.start_date,
@@ -498,7 +502,7 @@ impl DashboardTimApp {
         if self.draft.renewal_text == self.settings.renewal_day.to_string() {
             self.draft.renewal_text = updated.renewal_day.to_string();
         }
-        if self.draft.active_msisdn == self.msisdn {
+        if self.draft.active_msisdn == self.msisdn && !updated.active_msisdn.is_empty() {
             self.draft.active_msisdn = updated.active_msisdn.clone();
         }
         self.settings = updated;
@@ -539,8 +543,17 @@ impl DashboardTimApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        // Any message other than a second click on the same button withdraws the confirmation.
-        let clear_confirmed = std::mem::take(&mut self.confirm_clear);
+        let clear_asked_at = self.confirm_clear;
+        // Any other user action withdraws the confirmation; timers and window events do not.
+        if !matches!(
+            message,
+            Message::DismissToast(_)
+                | Message::WindowResized(_)
+                | Message::GeometrySettleTick(_)
+                | Message::SyncProgress(_)
+        ) {
+            self.confirm_clear = None;
+        }
         match message {
             Message::SelectPreset(mode, offset) => {
                 self.apply_preset_range(mode, offset);
@@ -636,13 +649,13 @@ impl DashboardTimApp {
             Message::SyncCompleted(outcome) => {
                 self.syncing = false;
                 self.sync_status_text.clear();
-                if self.quitting {
-                    return iced::exit();
-                }
                 let saved = match &outcome {
                     Ok(result) => self.apply_sync_result(result),
                     Err(_) => Ok(()),
                 };
+                if self.quitting {
+                    return iced::exit();
+                }
                 self.reload_period();
                 match (outcome, saved) {
                     (Err(DashboardError::Cancelled), _) => {
@@ -818,11 +831,12 @@ impl DashboardTimApp {
                     Err(err) => self.show_toast("Scollegamento fallito", err.to_string(), true),
                 }
             }
-            Message::ClearArchive if !clear_confirmed => {
-                self.confirm_clear = true;
-                Task::none()
-            }
             Message::ClearArchive => {
+                // A double click is one gesture, not a confirmation.
+                if clear_asked_at.is_none_or(|asked| asked.elapsed() < CONFIRM_DELAY) {
+                    self.confirm_clear = clear_asked_at.or(Some(Instant::now()));
+                    return Task::none();
+                }
                 let outcome = self.backup_and_clear();
                 self.refresh_from_storage();
                 match outcome {
@@ -961,29 +975,25 @@ fn posix_signal_stream() -> impl iced::futures::Stream<Item = Message> {
             let mut sigterm = signal(SignalKind::terminate()).ok();
             let mut sigint = signal(SignalKind::interrupt()).ok();
 
-            let wait_term = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+            loop {
+                let wait_term = async {
+                    match sigterm.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let wait_int = async {
+                    match sigint.as_mut() {
+                        Some(s) => s.recv().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = wait_term => {}
+                    _ = wait_int => {}
                 }
-            };
-            let wait_int = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
-
-            tokio::select! {
-                _ = wait_term => {}
-                _ = wait_int => {}
+                let _ = output.send(Message::SignalQuit).await;
             }
-            let _ = output.send(Message::SignalQuit).await;
-
-            // Keep stream alive until app exits
-            std::future::pending::<()>().await;
         },
     )
 }
