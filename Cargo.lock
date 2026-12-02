@@ -728,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "dashboard-tim-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "csv",
  "jiff",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "dashboard-tim-infra"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "dashboard-tim-core",
  "futures-util",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "dashboard-tim-ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "dashboard-tim-core",
  "dashboard-tim-infra",

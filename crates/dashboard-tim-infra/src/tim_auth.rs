@@ -18,9 +18,7 @@ use tracing::{info, warn};
 
 use crate::session::{load_saved_session, save_session};
 
-/// How long the interactive login ignores the token the API just refused, so MyTIM can replace
-/// it, counted from when a logged-in page first shows it. Past this, MyTIM really is serving that token and the API error must surface.
-const REJECTED_TOKEN_GRACE: Duration = Duration::from_secs(15);
+const TOKEN_COOKIE: &str = "authToken";
 
 #[derive(Debug, Deserialize)]
 struct CdpTarget {
@@ -130,7 +128,7 @@ impl TimBrowserAuth {
         if headless {
             cmd.arg("--headless=new");
         }
-        cmd.arg(&self.site.start_url)
+        cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -179,7 +177,6 @@ impl TimBrowserAuth {
     pub async fn try_silent_refresh(
         &self,
         timeout_seconds: u64,
-        rejected_token: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Option<SavedSession>, DashboardError> {
         let has_files =
@@ -189,12 +186,9 @@ impl TimBrowserAuth {
         }
 
         info!("Tentativo rinnovo silenzioso sessione MyTIM via profilo salvato");
-        match self
-            .login(true, timeout_seconds, rejected_token, cancel)
-            .await
-        {
+        match self.login(true, timeout_seconds, cancel).await {
             Ok(session) => Ok(Some(session)),
-            Err(DashboardError::Cancelled) => Err(DashboardError::Cancelled),
+            Err(e @ (DashboardError::Cancelled | DashboardError::Api(_))) => Err(e),
             Err(e) => {
                 info!("Rinnovo silenzioso non riuscito: {e}");
                 Ok(None)
@@ -205,43 +199,56 @@ impl TimBrowserAuth {
     pub async fn interactive_login(
         &self,
         timeout_seconds: u64,
-        rejected_token: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<SavedSession, DashboardError> {
         info!("Avvio login interattivo MyTIM nel browser");
-        self.login(false, timeout_seconds, rejected_token, cancel)
-            .await
+        self.login(false, timeout_seconds, cancel).await
     }
 
     async fn login(
         &self,
         headless: bool,
         timeout_seconds: u64,
-        rejected_token: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<SavedSession, DashboardError> {
         if cancel.is_cancelled() {
             return Err(DashboardError::Cancelled);
         }
+        self.check_reachable(cancel).await?;
         let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
         let mut child = self.spawn_chromium(headless)?;
         let port = self.wait_for_cdp_port(&mut child, deadline, cancel).await;
         let result = match &port {
             Ok(port) => {
-                self.poll_for_token(
-                    &mut child,
-                    *port,
-                    deadline,
-                    headless,
-                    rejected_token,
-                    cancel,
-                )
-                .await
+                self.poll_for_token(&mut child, *port, deadline, headless, cancel)
+                    .await
             }
             Err(e) => Err(e.clone()),
         };
         close_browser(&mut child, port.ok()).await;
         result
+    }
+
+    /// The browser would only show its own error page until the login times out.
+    async fn check_reachable(&self, cancel: &CancellationToken) -> Result<(), DashboardError> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| DashboardError::Api(e.to_string()))?;
+        tokio::select! {
+            _ = cancel.cancelled() => Err(DashboardError::Cancelled),
+            response = http.get(&self.site.start_url).send() => match response {
+                Err(e) if e.is_connect() => {
+                    warn!("{} non raggiungibile: {}", self.site.host, e.without_url());
+                    Err(DashboardError::Api(format!(
+                        "Il sito {} non risponde da questa connessione: riprova più tardi o cambia rete.",
+                        self.site.host
+                    )))
+                }
+                _ => Ok(()),
+            },
+        }
     }
 
     async fn poll_for_token(
@@ -250,14 +257,13 @@ impl TimBrowserAuth {
         port: u16,
         deadline: Instant,
         silent: bool,
-        rejected_token: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<SavedSession, DashboardError> {
         let http = devtools_http().map_err(|e| DashboardError::Auth(e.to_string()))?;
 
         let list_url = format!("http://127.0.0.1:{port}/json/list");
         let mut saw_page = false;
-        let mut rejected_since = None;
+        let mut opened = false;
 
         while Instant::now() < deadline {
             if let Ok(Some(_)) = child.try_wait() {
@@ -280,11 +286,8 @@ impl TimBrowserAuth {
                     ));
                 }
 
-                if page_targets
-                    .iter()
-                    .any(|page| page.url.contains("authorize/login"))
-                {
-                    rejected_since = None;
+                if !opened && let Some(page) = page_targets.iter().find(|p| !p.ws_url.is_empty()) {
+                    opened = self.open_without_token(&page.ws_url).await.is_some();
                 }
 
                 for page in page_targets {
@@ -299,12 +302,6 @@ impl TimBrowserAuth {
                         && !page.ws_url.is_empty()
                         && let Some(token) = self.fetch_auth_token(&page.ws_url).await
                     {
-                        if Some(token.as_str()) == rejected_token {
-                            let since = *rejected_since.get_or_insert_with(Instant::now);
-                            if silent || since.elapsed() < REJECTED_TOKEN_GRACE {
-                                continue;
-                            }
-                        }
                         let token = if silent {
                             token
                         } else {
@@ -339,21 +336,39 @@ impl TimBrowserAuth {
         ))
     }
 
+    /// Opens the site after dropping the token a previous login left in the profile, so that any
+    /// token seen later was issued by this login. The SSO cookies stay.
+    async fn open_without_token(&self, page_ws_url: &str) -> Option<()> {
+        for cookie in self.token_cookies(page_ws_url).await? {
+            let target = json!({
+                "name": TOKEN_COOKIE,
+                "domain": cookie.get("domain")?,
+                "path": cookie.get("path")?,
+            });
+            cdp_call(page_ws_url, "Network.deleteCookies", target).await?;
+        }
+        if !self.token_cookies(page_ws_url).await?.is_empty() {
+            return None;
+        }
+        let target = json!({ "url": self.site.start_url });
+        // A slow site answers past the call's timeout, and navigating again would restart it.
+        let _ = cdp_call(page_ws_url, "Page.navigate", target).await;
+        Some(())
+    }
+
+    async fn token_cookies(&self, page_ws_url: &str) -> Option<Vec<Value>> {
+        let params = json!({ "urls": self.site.cookie_urls });
+        let mut result = cdp_call(page_ws_url, "Network.getCookies", params).await?;
+        let Value::Array(mut cookies) = result.get_mut("cookies")?.take() else {
+            return None;
+        };
+        cookies.retain(|c| c.get("name").and_then(Value::as_str) == Some(TOKEN_COOKIE));
+        Some(cookies)
+    }
+
     async fn fetch_auth_token(&self, page_ws_url: &str) -> Option<String> {
-        let result = cdp_call(
-            page_ws_url,
-            "Network.getCookies",
-            json!({ "urls": self.site.cookie_urls }),
-        )
-        .await?;
-        let token = result
-            .get("cookies")?
-            .as_array()?
-            .iter()
-            .find(|c| c.get("name").and_then(Value::as_str) == Some("authToken"))?
-            .get("value")?
-            .as_str()?
-            .trim();
+        let cookies = self.token_cookies(page_ws_url).await?;
+        let token = cookies.first()?.get("value")?.as_str()?.trim();
         (!token.is_empty()).then(|| token.to_string())
     }
 }

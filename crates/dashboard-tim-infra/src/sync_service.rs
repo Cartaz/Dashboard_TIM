@@ -35,11 +35,8 @@ where
 {
     let auth = TimBrowserAuth::new(paths.browser_profile_dir(), paths.session_file());
     let saved = load_saved_session(&paths.session_file());
-    let mut rejected_token = None;
 
     if request.force_login {
-        // Reconnecting with the same token would only repeat the failure that led here.
-        rejected_token = saved.has_token().then_some(saved.auth_token);
         on_progress("Apro il browser su MyTIM per l'accesso…");
     } else {
         if saved.has_token() {
@@ -49,7 +46,6 @@ where
             {
                 Err(DashboardError::Auth(_)) => {
                     info!("Token salvato scaduto, provo rinnovo silenzioso");
-                    rejected_token = Some(saved.auth_token);
                 }
                 done => return done,
             }
@@ -57,11 +53,7 @@ where
 
         on_progress("Rinnovo sessione MyTIM in corso…");
         let refreshed = auth
-            .try_silent_refresh(
-                TimDefaults::SILENT_REFRESH_TIMEOUT_SECONDS,
-                rejected_token.as_deref(),
-                cancel,
-            )
+            .try_silent_refresh(TimDefaults::SILENT_REFRESH_TIMEOUT_SECONDS, cancel)
             .await?;
         if let Some(session) = refreshed {
             let client = TimApiClient::new(&session.auth_token)?;
@@ -69,7 +61,6 @@ where
             {
                 Err(DashboardError::Auth(_)) => {
                     info!("Token rinnovato non accettato, richiesto accesso interattivo");
-                    rejected_token = Some(session.auth_token);
                 }
                 done => return done,
             }
@@ -78,11 +69,7 @@ where
     }
 
     let session = auth
-        .interactive_login(
-            TimDefaults::LOGIN_TIMEOUT_SECONDS,
-            rejected_token.as_deref(),
-            cancel,
-        )
+        .interactive_login(TimDefaults::LOGIN_TIMEOUT_SECONDS, cancel)
         .await?;
     let client = TimApiClient::new(&session.auth_token)?;
     sync_with_client(paths, storage, request, &client, cancel, &mut on_progress).await
