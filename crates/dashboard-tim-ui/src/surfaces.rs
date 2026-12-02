@@ -1,5 +1,4 @@
-//! Pixel-faithful Dark Neumorphism surfaces matching `RaisedSurface.qml` and
-//! `InsetSurface.qml` + `shaders/neumorphic_inset.frag` with 0.5x LRU raster caching.
+//! Dark-neumorphism surfaces, rasterized at half scale into an LRU cache.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -118,8 +117,7 @@ fn raised_pad(kind: SurfaceKind) -> u32 {
     }
 }
 
-/// Rasterizes dual Gaussian outer shadows (+ optional orange accent glow) at 0.5x scale,
-/// faithfully reproducing `RaisedSurface.qml`.
+/// Rasterizes dual Gaussian outer shadows (+ optional orange accent glow) at 0.5x scale.
 fn rasterize_raised_shadow(
     w: u32,
     h: u32,
@@ -210,7 +208,7 @@ fn rasterize_raised_shadow(
     adv_image::Handle::from_rgba(img_w, img_h, rgba)
 }
 
-/// Exact 1:1 port of `ui/qml/shaders/neumorphic_inset.frag` into a cached RGBA pixmap!
+/// Inset bevel as a cached RGBA pixmap.
 /// Rasterizes at 0.5x scale for larger panels/rows (4x less RAM, drawn with `FilterMethod::Linear`),
 /// keeping 1x for small pills/buttons so corners remain razor sharp.
 fn rasterize_inset_surface(
@@ -701,7 +699,7 @@ impl<'a, Message: 'a> From<TimSurface<'a, Message>> for Element<'a, Message> {
     }
 }
 
-/// Configuration for `neu_button` matching `NeuButton.qml`.
+/// Configuration for `neu_button`.
 #[derive(Debug, Clone, Copy)]
 pub struct NeuButtonOpts {
     pub accent: bool,
@@ -823,7 +821,7 @@ pub fn neu_button_custom<'a, Message: Clone + 'a>(
     }
 }
 
-/// Neumorphic toggle switch matching `NeuToggle.qml` (46x26 track, 18x18 raised thumb, 9x9 dot).
+/// Neumorphic toggle switch (46x26 track, 18x18 raised thumb, 9x9 dot).
 pub fn neu_toggle<'a, Message: Clone + 'a>(
     checked: bool,
     on_toggle: Message,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installer idempotente per Dashboard TIM (Rust nativo v2.0.0 — zero Python/.venv).
+# Installer idempotente per Dashboard TIM.
 
 set -Eeuo pipefail
 
@@ -29,6 +29,8 @@ install -m 644 "${SCRIPT_DIR}/assets/icons/dashboard-tim.svg" "${ICON_DIR}/dashb
 
 cat > "${BIN_DIR}/dashboard-tim" <<EOF
 #!/usr/bin/env bash
+# glibc legge questo limite solo all'avvio del processo.
+export MALLOC_ARENA_MAX="\${MALLOC_ARENA_MAX:-2}"
 exec "${INSTALL_DIR}/dashboard-tim" "\$@"
 EOF
 chmod 755 "${BIN_DIR}/dashboard-tim"

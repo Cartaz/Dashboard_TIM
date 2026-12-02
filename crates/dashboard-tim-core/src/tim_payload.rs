@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 
+use jiff::civil::Date;
 use serde_json::Value;
 
-use crate::models::{DashboardError, DataMovement, RenewalEvent, SimLine};
+use crate::date_ranges::parse_iso_date;
+use crate::models::{DashboardError, DataMovement, RenewalDetection, RenewalEvent, SimLine};
 use crate::volume_parser::parse_volume_to_bytes;
 
 /// Parses `/api/v6/consistenze` response into `SimLine` entries, preserving exact prefix deduplication.
@@ -64,13 +66,23 @@ pub fn parse_sim_lines_payload(payload: &Value) -> Result<Vec<SimLine>, Dashboar
     Ok(lines)
 }
 
-/// Extracts `(dati_event_count, boundary_cr_str)` from an `AGGR` payload.
-/// Returns `None` if `status != "OK"` or there are no DATI events.
-pub fn extract_aggr_dati_info(aggr: &Value) -> Option<(usize, String)> {
-    let obj = aggr.as_object()?;
-    if obj.get("status").and_then(Value::as_str) != Some("OK") {
-        return None;
+fn require_ok(payload: &Value) -> Result<&serde_json::Map<String, Value>, DashboardError> {
+    let obj = payload.as_object().ok_or_else(|| {
+        DashboardError::Api("Struttura risposta MyTIM non riconosciuta.".to_string())
+    })?;
+    match obj.get("status").and_then(Value::as_str) {
+        Some("OK") => Ok(obj),
+        other => Err(DashboardError::Api(format!(
+            "MyTIM ha risposto con stato {}.",
+            other.unwrap_or("assente")
+        ))),
     }
+}
+
+/// Extracts `(dati_event_count, boundary_cr_str)` from an `AGGR` payload.
+/// `Ok(None)` means there are no DATI events; a non-OK status is `Unavailable`.
+pub fn extract_aggr_dati_info(aggr: &Value) -> Result<Option<(usize, String)>, DashboardError> {
+    let obj = require_ok(aggr).map_err(|e| DashboardError::Unavailable(e.to_string()))?;
 
     let mut dati_events = 0usize;
     if let Some(movements) = obj.get("movements").and_then(Value::as_array) {
@@ -82,7 +94,7 @@ pub fn extract_aggr_dati_info(aggr: &Value) -> Option<(usize, String)> {
         }
     }
     if dati_events == 0 {
-        return None;
+        return Ok(None);
     }
 
     let boundary_str = match obj.get("finalCR") {
@@ -90,24 +102,20 @@ pub fn extract_aggr_dati_info(aggr: &Value) -> Option<(usize, String)> {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
     };
-    Some((dati_events, boundary_str))
+    Ok(Some((dati_events, boundary_str)))
 }
 
 #[derive(Debug, Clone)]
 pub struct DatiPage<'a> {
     pub details: Vec<&'a serde_json::Map<String, Value>>,
-    pub current_page: u32,
     pub total_pages: u32,
     pub last_event_id: String,
     pub last_event_cdr_key: String,
 }
 
 /// Extracts a page of raw `DATI` movement detail objects and pagination metadata.
-pub fn extract_dati_page(payload: &Value) -> Option<DatiPage<'_>> {
-    let obj = payload.as_object()?;
-    if obj.get("status").and_then(Value::as_str) != Some("OK") {
-        return None;
-    }
+pub fn extract_dati_page(payload: &Value) -> Result<DatiPage<'_>, DashboardError> {
+    let obj = require_ok(payload)?;
     let mut details = Vec::new();
     if let Some(movements) = obj.get("movements").and_then(Value::as_array) {
         for group in movements {
@@ -122,18 +130,25 @@ pub fn extract_dati_page(payload: &Value) -> Option<DatiPage<'_>> {
             }
         }
     }
-    let current_page = val_to_u32(obj.get("pageNumber")).unwrap_or(1);
     let total_pages = val_to_u32(obj.get("totalPages")).unwrap_or(1);
     let last_event_id = non_empty_or(obj.get("lastEventId"), "null");
     let last_event_cdr_key = non_empty_or(obj.get("lastEventCdrKey"), "null");
 
-    Some(DatiPage {
+    Ok(DatiPage {
         details,
-        current_page,
         total_pages,
         last_event_id,
         last_event_cdr_key,
     })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedMovements {
+    pub movements: Vec<DataMovement>,
+    /// Rows dropped because their date or volume could not be read.
+    pub skipped: usize,
+    /// Rows MyTIM announced but never sent.
+    pub missing: usize,
 }
 
 /// Normalizes raw DATI movement maps and assigns deterministic `occurrence_index`
@@ -142,19 +157,22 @@ pub fn parse_data_movements_payload(
     msisdn: &str,
     raw_details: &[&serde_json::Map<String, Value>],
     source_profile: &str,
-) -> Vec<DataMovement> {
+) -> ParsedMovements {
     use std::borrow::Cow;
     type MovementKey<'a> = (Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
 
     let mut seen_counts: HashMap<MovementKey<'_>, u32> = HashMap::with_capacity(raw_details.len());
     let mut parsed = Vec::with_capacity(raw_details.len());
+    let mut skipped = 0usize;
 
     for item in raw_details {
         let dt_cow: Cow<'_, str> = match item.get("dateTime") {
             Some(Value::String(s)) => Cow::Borrowed(s.trim()),
             other => Cow::Owned(val_to_string(other).trim().to_string()),
         };
-        if dt_cow.len() < 10 {
+        let event_date: String = dt_cow.chars().take(10).collect();
+        if parse_iso_date(&event_date).is_none() {
+            skipped += 1;
             continue;
         }
         let vol_cow: Cow<'_, str> = match item.get("volume") {
@@ -181,12 +199,10 @@ pub fn parse_data_movements_payload(
             other => Cow::Owned(val_to_string(other).trim().to_string()),
         };
 
-        let event_date = if dt_cow.is_ascii() {
-            dt_cow[..10].to_string()
-        } else {
-            dt_cow.chars().take(10).collect()
+        let Some(volume_bytes) = parse_volume_to_bytes(&vol_cow) else {
+            skipped += 1;
+            continue;
         };
-        let volume_bytes = parse_volume_to_bytes(&vol_cow);
         let amount = safe_float(item.get("amount"));
 
         let dt_str = dt_cow.to_string();
@@ -209,17 +225,19 @@ pub fn parse_data_movements_payload(
             source_profile: source_profile.to_string(),
         });
     }
-    parsed
+    ParsedMovements {
+        movements: parsed,
+        skipped,
+        missing: 0,
+    }
 }
 
 /// Parses `ATTRINN` renewal events payload.
-pub fn parse_renewals_payload(msisdn: &str, payload: &Value) -> Vec<RenewalEvent> {
-    let Some(obj) = payload.as_object() else {
-        return Vec::new();
-    };
-    if obj.get("status").and_then(Value::as_str) != Some("OK") {
-        return Vec::new();
-    }
+pub fn parse_renewals_payload(
+    msisdn: &str,
+    payload: &Value,
+) -> Result<Vec<RenewalEvent>, DashboardError> {
+    let obj = require_ok(payload)?;
     let mut renewals = Vec::new();
     if let Some(groups) = obj.get("movements").and_then(Value::as_array) {
         for group in groups {
@@ -229,10 +247,10 @@ pub fn parse_renewals_payload(msisdn: &str, payload: &Value) -> Vec<RenewalEvent
                         continue;
                     };
                     let dt = val_to_string(map.get("dateTime")).trim().to_string();
-                    if dt.len() < 10 {
+                    let event_date = dt.chars().take(10).collect::<String>();
+                    if parse_iso_date(&event_date).is_none() {
                         continue;
                     }
-                    let event_date = dt.chars().take(10).collect::<String>();
                     let desc = val_to_string(map.get("desc")).trim().to_string();
                     let amount = safe_float(map.get("amount"));
                     renewals.push(RenewalEvent {
@@ -246,7 +264,51 @@ pub fn parse_renewals_payload(msisdn: &str, payload: &Value) -> Vec<RenewalEvent
             }
         }
     }
-    renewals
+    Ok(renewals)
+}
+
+/// Same day of the month, allowing for one of the two being clamped to a shorter month.
+fn same_renewal_day(a: Date, b: Date) -> bool {
+    let clamped_to = |day: i8, other: Date| day.min(other.days_in_month()) == other.day();
+    clamped_to(a.day(), b) || clamped_to(b.day(), a)
+}
+
+/// Renewal day implied by the stored renewals, newest first.
+///
+/// A line can renew several offers (e.g. base plan and data add-on). When another offer renewed
+/// on a different day in the two months before the latest event, the choice is the user's. A
+/// renewal on the last day of a short month is clamped, so the highest recent day of that
+/// offer wins.
+pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> RenewalDetection {
+    let Some((latest, latest_date)) = newest_first
+        .first()
+        .and_then(|event| Some((event, parse_iso_date(&event.event_date)?)))
+    else {
+        return RenewalDetection::Unknown;
+    };
+    let recent_from = latest_date
+        .checked_sub(jiff::Span::new().days(62))
+        .unwrap_or(latest_date);
+    let mut same_offer_max = latest_date.day();
+    for event in newest_first {
+        let Some(date) = parse_iso_date(&event.event_date) else {
+            continue;
+        };
+        if date < recent_from {
+            continue;
+        }
+        if event.description == latest.description {
+            same_offer_max = same_offer_max.max(date.day());
+        } else if !same_renewal_day(date, latest_date) {
+            return RenewalDetection::Ambiguous;
+        }
+    }
+    let clamped = latest_date.day() == latest_date.days_in_month();
+    RenewalDetection::Day(if clamped {
+        same_offer_max
+    } else {
+        latest_date.day()
+    } as u8)
 }
 
 fn val_to_string(v: Option<&Value>) -> String {
@@ -314,7 +376,7 @@ mod tests {
         ];
         let maps: Vec<&serde_json::Map<String, Value>> =
             raw_vals.iter().filter_map(Value::as_object).collect();
-        let parsed = parse_data_movements_payload("3330000000", &maps, "PROF16");
+        let parsed = parse_data_movements_payload("3330000000", &maps, "PROF16").movements;
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].occurrence_index, 0);
         assert_eq!(parsed[1].occurrence_index, 1);
@@ -350,7 +412,7 @@ mod tests {
             "finalCR": 16.94,
             "movements": [{"reqCategory": "DATI", "numOfEvents": 2, "totalUsage": "384.00 MB"}]
         });
-        let (count, cr) = extract_aggr_dati_info(&aggr).unwrap();
+        let (count, cr) = extract_aggr_dati_info(&aggr).unwrap().unwrap();
         assert_eq!(count, 2);
         assert_eq!(cr, "16.94");
 
@@ -369,9 +431,71 @@ mod tests {
         });
         let parsed = extract_dati_page(&page1).unwrap();
         assert_eq!(parsed.details.len(), 1);
-        assert_eq!(parsed.current_page, 1);
         assert_eq!(parsed.total_pages, 2);
         assert_eq!(parsed.last_event_id, "evt1");
         assert_eq!(parsed.last_event_cdr_key, "cdr1");
+    }
+
+    #[test]
+    fn non_ok_status_is_an_error_not_empty_data() {
+        let ko = json!({"status": "KO"});
+        assert!(extract_aggr_dati_info(&ko).is_err());
+        assert!(extract_dati_page(&ko).is_err());
+        assert!(parse_renewals_payload("1", &ko).is_err());
+        let empty = json!({"status": "OK", "movements": []});
+        assert_eq!(extract_aggr_dati_info(&empty).unwrap(), None);
+    }
+
+    #[test]
+    fn unreadable_rows_are_counted_not_stored_as_zero() {
+        let raw = [
+            json!({"dateTime": "2026-11-28T10:00:00", "volume": "1.234,56 MB", "desc": "x"}),
+            json!({"dateTime": "ieri mattina", "volume": "1 MB", "desc": "x"}),
+            json!({"dateTime": "2026-11-28T10:00:00", "volume": "0 B", "desc": "x"}),
+        ];
+        let maps: Vec<_> = raw.iter().filter_map(Value::as_object).collect();
+        let parsed = parse_data_movements_payload("1", &maps, "PROF16");
+        assert_eq!((parsed.movements.len(), parsed.skipped), (1, 2));
+    }
+
+    fn renewal(date: &str, desc: &str) -> RenewalEvent {
+        RenewalEvent {
+            msisdn: "1".into(),
+            event_datetime: format!("{date}T00:00:08"),
+            event_date: date.into(),
+            description: desc.into(),
+            amount: 0.0,
+        }
+    }
+
+    #[test]
+    fn renewal_day_survives_february_and_stays_manual_with_two_offers() {
+        let feb = [renewal("2027-02-28", "base"), renewal("2027-01-30", "base")];
+        assert_eq!(detect_renewal_day(&feb), RenewalDetection::Day(30));
+
+        let moved = [renewal("2027-03-15", "base"), renewal("2027-01-30", "base")];
+        assert_eq!(detect_renewal_day(&moved), RenewalDetection::Day(15));
+
+        let moved_to_30 = [
+            renewal("2026-09-30", "base"),
+            renewal("2026-08-30", "base"),
+            renewal("2026-03-31", "base"),
+        ];
+        assert_eq!(detect_renewal_day(&moved_to_30), RenewalDetection::Day(30));
+
+        let two = [renewal("2026-11-15", "giga"), renewal("2026-10-30", "base")];
+        assert_eq!(detect_renewal_day(&two), RenewalDetection::Ambiguous);
+        assert_eq!(detect_renewal_day(&[]), RenewalDetection::Unknown);
+
+        let same_day = [renewal("2026-11-15", "giga"), renewal("2026-10-15", "base")];
+        assert_eq!(detect_renewal_day(&same_day), RenewalDetection::Day(15));
+
+        let same_day_feb = [
+            renewal("2027-02-28", "base"),
+            renewal("2027-02-28", "giga"),
+            renewal("2027-01-30", "giga"),
+            renewal("2027-01-30", "base"),
+        ];
+        assert_eq!(detect_renewal_day(&same_day_feb), RenewalDetection::Day(30));
     }
 }

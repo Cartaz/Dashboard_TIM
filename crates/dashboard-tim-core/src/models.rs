@@ -1,18 +1,21 @@
 //! Typed domain models, error types, and persistent settings/session structures.
 
 use jiff::civil::Date;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::constants::{TimDefaults, UIConstraints};
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DashboardError {
     #[error("{0}")]
     Auth(String),
     #[error("{0}")]
     Api(String),
+    /// MyTIM answered, but says it has no data for the request.
     #[error("{0}")]
-    SyncInProgress(String),
+    Unavailable(String),
+    #[error("Operazione annullata.")]
+    Cancelled,
     #[error("{0}")]
     Storage(String),
     #[error("{0}")]
@@ -82,6 +85,13 @@ impl DailyUsage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodPhase {
+    Past,
+    Current,
+    Future,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeriodSummary {
     pub start_date: Date,
@@ -90,8 +100,14 @@ pub struct PeriodSummary {
     pub total_bytes: u64,
     pub total_blocks: u64,
     pub days: Vec<DailyUsage>,
+    pub phase: PeriodPhase,
+    /// Last day covered by downloaded data (the last sync day, never after today).
+    pub data_through: Date,
+    /// Days of the period covered by downloaded data.
     pub elapsed_days: i32,
     pub total_days: i32,
+    /// Days left after `data_through` (after yesterday when nothing in the period was
+    /// downloaded yet); at least 1 while the period is running.
     pub remaining_days: i32,
     pub peak_day: Option<DailyUsage>,
 }
@@ -149,54 +165,35 @@ impl PeriodSummary {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalDetection {
+    Unknown,
+    Day(u8),
+    /// Several offers renew on different days: the choice is the user's.
+    Ambiguous,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncResult {
     pub msisdn: String,
-    pub profiles_synced: Vec<String>,
+    /// The line requested by the settings was missing, so `msisdn` was picked instead.
+    pub line_replaced: bool,
     pub events_fetched: usize,
-    pub events_stored: usize,
-    pub detected_renewal_day: Option<u8>,
-    pub last_renewal_desc: String,
-    pub synced_at: String,
+    pub renewal: RenewalDetection,
+    /// Non-fatal problems the user must know about (partial downloads, unreadable rows).
+    pub warnings: Vec<String>,
 }
 
-fn default_monthly_limit_gb() -> f64 {
-    TimDefaults::DEFAULT_MONTHLY_LIMIT_GB
-}
-fn default_renewal_day() -> u8 {
-    TimDefaults::DEFAULT_RENEWAL_DAY
-}
-fn default_true() -> bool {
-    true
-}
-fn default_font_scale() -> f64 {
-    1.0
-}
-fn default_window_width() -> u32 {
-    UIConstraints::WINDOW_DEFAULT_WIDTH
-}
-fn default_window_height() -> u32 {
-    UIConstraints::WINDOW_DEFAULT_HEIGHT
-}
-
-/// Persistent user settings — 100% JSON-compatible with Python `settings.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Persistent user settings (`settings.json`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AppSettings {
-    #[serde(default = "default_monthly_limit_gb")]
     pub monthly_limit_gb: f64,
-    #[serde(default = "default_renewal_day")]
     pub renewal_day: u8,
-    #[serde(default = "default_true")]
     pub auto_detect_renewal_day: bool,
-    #[serde(default = "default_true")]
     pub sync_history_months: bool,
-    #[serde(default)]
     pub active_msisdn: String,
-    #[serde(default = "default_font_scale")]
     pub font_scale: f64,
-    #[serde(default = "default_window_width")]
     pub window_width: u32,
-    #[serde(default = "default_window_height")]
     pub window_height: u32,
 }
 
@@ -252,8 +249,7 @@ impl AppSettings {
         }
     }
 
-    /// Tolerant parser matching Python's `load_settings`: ignores unknown keys and
-    /// falls back to defaults for any malformed individual field.
+    /// Tolerant parser: ignores unknown keys and falls back to defaults for any malformed individual field.
     pub fn from_json_str(raw: &str) -> Self {
         let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw)
         else {
@@ -288,14 +284,11 @@ impl AppSettings {
     }
 }
 
-/// Lightweight local session state — 100% JSON-compatible with Python `session.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Local session state (`session.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SavedSession {
-    #[serde(default)]
     pub auth_token: String,
-    #[serde(default)]
     pub msisdn: String,
-    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -352,13 +345,9 @@ pub enum PresetMode {
 pub struct DailyRowItem {
     pub iso_date: String,
     pub date_label: String,
-    pub short_label: String,
-    pub day_number: String,
-    pub gb_value: f64,
     pub formatted_volume: String,
     pub block_count: u64,
     pub blocks_label: String,
-    pub time_span: String,
     pub ratio: f32,
     pub is_today: bool,
     pub is_peak: bool,
@@ -369,7 +358,6 @@ pub struct DailyRowItem {
 pub struct ChartPoint {
     pub iso_date: String,
     pub day_num: String,
-    pub short_label: String,
     pub full_label: String,
     pub gb: f64,
     pub blocks: u64,

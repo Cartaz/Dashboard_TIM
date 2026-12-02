@@ -3,13 +3,12 @@
 use std::time::Duration;
 
 use dashboard_tim_core::constants::TimDefaults;
-use dashboard_tim_core::models::{DashboardError, DataMovement, RenewalEvent, SimLine};
+use dashboard_tim_core::models::{DashboardError, RenewalEvent, SimLine};
 use dashboard_tim_core::tim_payload::{
-    extract_aggr_dati_info, extract_dati_page, parse_data_movements_payload,
+    ParsedMovements, extract_aggr_dati_info, extract_dati_page, parse_data_movements_payload,
     parse_renewals_payload, parse_sim_lines_payload,
 };
 use jiff::Zoned;
-use rand::Rng;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER, USER_AGENT,
 };
@@ -17,15 +16,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+const MAX_PAGES: u32 = 50;
+
 fn hex24() -> String {
-    let mut bytes = [0u8; 12];
-    rand::rng().fill(&mut bytes);
-    let mut out = String::with_capacity(24);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    format!("{:024x}", rand::random::<u128>() >> 32)
 }
 
 pub struct TimApiClient {
@@ -65,7 +59,11 @@ impl TimApiClient {
         })
     }
 
-    fn build_headers(&self, url: &str) -> Result<HeaderMap, DashboardError> {
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
+    }
+
+    fn build_headers(&self) -> Result<HeaderMap, DashboardError> {
         let now = Zoned::now();
         let date_str = now.strftime("%Y-%m-%d").to_string();
         let ms = now.subsec_nanosecond() / 1_000_000;
@@ -120,17 +118,6 @@ impl TimApiClient {
             USER_AGENT,
             HeaderValue::from_static(TimDefaults::USER_AGENT),
         );
-
-        if url.contains("movements") || url.contains("api/linea") {
-            headers.insert(
-                HeaderName::from_static("devicetype"),
-                HeaderValue::from_static("ANDROID"),
-            );
-            headers.insert(
-                HeaderName::from_static("clientversion"),
-                HeaderValue::from_static("1"),
-            );
-        }
         Ok(headers)
     }
 
@@ -141,7 +128,7 @@ impl TimApiClient {
         cancel: &CancellationToken,
     ) -> Result<Value, DashboardError> {
         let url = format!("{}{}", self.base_url, path);
-        let headers = self.build_headers(&url)?;
+        let headers = self.build_headers()?;
 
         let mut req = self.http.get(&url).headers(headers);
         if let Some(q) = params {
@@ -150,10 +137,10 @@ impl TimApiClient {
 
         let response = tokio::select! {
             _ = cancel.cancelled() => {
-                return Err(DashboardError::Api("Operazione annullata.".to_string()));
+                return Err(DashboardError::Cancelled);
             }
             res = req.send() => {
-                res.map_err(|e| DashboardError::Api(format!("Errore di rete verso TIM: {e}")))?
+                res.map_err(|e| DashboardError::Api(format!("Errore di rete verso TIM: {}", e.without_url())))?
             }
         };
 
@@ -164,15 +151,17 @@ impl TimApiClient {
             ));
         }
         if status.as_u16() >= 400 {
+            // The path contains the phone number: only its last segment is safe to show and log.
+            let endpoint = path.rsplit('/').next().unwrap_or_default();
             return Err(DashboardError::Api(format!(
-                "Risposta HTTP {} da MyTIM ({path}).",
+                "Risposta HTTP {} da MyTIM ({endpoint}).",
                 status.as_u16()
             )));
         }
 
         let payload: Value = tokio::select! {
             _ = cancel.cancelled() => {
-                return Err(DashboardError::Api("Operazione annullata.".to_string()));
+                return Err(DashboardError::Cancelled);
             }
             res = response.json::<Value>() => {
                 res.map_err(|_| DashboardError::Api("Risposta MyTIM non in formato JSON valido.".to_string()))?
@@ -195,7 +184,7 @@ impl TimApiClient {
         parse_sim_lines_payload(&payload)
     }
 
-    pub async fn get_aggregate_summary(
+    async fn get_aggregate_summary(
         &self,
         msisdn: &str,
         prof: &str,
@@ -223,36 +212,28 @@ impl TimApiClient {
         .await
     }
 
+    /// Downloads every DATI movement of a profile. A page that fails, repeats, comes back empty
+    /// too early or exceeds the page limit is an error.
     pub async fn get_data_movements(
         &self,
         msisdn: &str,
         prof: &str,
-        aggr_payload: Option<&Value>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<DataMovement>, DashboardError> {
-        let owned_aggr;
-        let aggr = match aggr_payload {
-            Some(v) => v,
-            None => {
-                owned_aggr = self.get_aggregate_summary(msisdn, prof, cancel).await?;
-                &owned_aggr
-            }
-        };
-
-        let Some((dati_events, boundary_str)) = extract_aggr_dati_info(aggr) else {
-            info!("Profilo {prof} non disponibile o senza eventi DATI per {msisdn}");
-            return Ok(Vec::new());
+    ) -> Result<ParsedMovements, DashboardError> {
+        let aggr = self.get_aggregate_summary(msisdn, prof, cancel).await?;
+        let Some((dati_events, boundary_str)) = extract_aggr_dati_info(&aggr)? else {
+            info!("Profilo {prof} senza eventi DATI");
+            return Ok(ParsedMovements::default());
         };
 
         let total_events_str = dati_events.to_string();
-        let mut page_payloads: Vec<Value> = Vec::new();
+        let mut pages: Vec<Value> = Vec::new();
         let mut page_number = "null".to_string();
         let mut next_flag = "null".to_string();
         let mut last_id = "null".to_string();
         let mut last_cdr_key = "null".to_string();
 
-        // Guardrail anti-loop infinito (max 50 pages)
-        for _ in 0..50 {
+        for current_page in 1..=MAX_PAGES {
             let params = [
                 ("prof", prof),
                 ("order", "1"),
@@ -275,34 +256,45 @@ impl TimApiClient {
                 )
                 .await?;
 
-            let Some(page) = extract_dati_page(&payload) else {
-                break;
-            };
-            let has_items = !page.details.is_empty();
-            let current_page = page.current_page;
-            let total_pages = page.total_pages;
-            let next_id = page.last_event_id;
-            let next_cdr = page.last_event_cdr_key;
-
-            page_payloads.push(payload);
-
-            if current_page >= total_pages || !has_items {
-                break;
+            let page = extract_dati_page(&payload)?;
+            if let Some(previous) = pages.last()
+                && !page.details.is_empty()
+                && extract_dati_page(previous)?.details == page.details
+            {
+                return Err(DashboardError::Api(
+                    "MyTIM ha ripetuto la stessa pagina di movimenti.".to_string(),
+                ));
+            }
+            let finished = current_page >= page.total_pages;
+            if page.details.is_empty() && !finished {
+                return Err(DashboardError::Api(
+                    "MyTIM ha interrotto l'elenco dei movimenti.".to_string(),
+                ));
             }
             next_flag = "Y".to_string();
-            last_id = next_id;
-            last_cdr_key = next_cdr;
+            last_id = page.last_event_id;
+            last_cdr_key = page.last_event_cdr_key;
             page_number = (current_page + 1).to_string();
+            pages.push(payload);
+
+            if finished {
+                break;
+            }
+            if current_page == MAX_PAGES {
+                return Err(DashboardError::Api(format!(
+                    "MyTIM ha più di {MAX_PAGES} pagine di movimenti."
+                )));
+            }
         }
 
         let mut raw_details = Vec::new();
-        for payload in &page_payloads {
-            if let Some(page) = extract_dati_page(payload) {
-                raw_details.extend(page.details);
-            }
+        for payload in &pages {
+            raw_details.extend(extract_dati_page(payload)?.details);
         }
-
-        Ok(parse_data_movements_payload(msisdn, &raw_details, prof))
+        Ok(ParsedMovements {
+            missing: dati_events.saturating_sub(raw_details.len()),
+            ..parse_data_movements_payload(msisdn, &raw_details, prof)
+        })
     }
 
     pub async fn get_renewals(
@@ -325,17 +317,13 @@ impl TimApiClient {
             ("pageNumber", "null"),
             ("totalEvents", "20"),
         ];
-        match self
+        let payload = self
             .get_json(
                 &format!("/api/balanceMovements/{msisdn}/ATTRINN"),
                 Some(&params),
                 cancel,
             )
-            .await
-        {
-            Ok(payload) => Ok(parse_renewals_payload(msisdn, &payload)),
-            Err(DashboardError::Auth(e)) => Err(DashboardError::Auth(e)),
-            Err(_) => Ok(Vec::new()),
-        }
+            .await?;
+        parse_renewals_payload(msisdn, &payload)
     }
 }

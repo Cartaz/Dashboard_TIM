@@ -4,18 +4,20 @@ use std::collections::HashMap;
 
 use jiff::civil::Date;
 
-use crate::date_ranges::{format_date_iso, format_date_row_it, format_date_short_it};
-use crate::models::{ChartPoint, DailyRowItem, DailyUsage, PeriodSummary, SortMode};
+use crate::date_ranges::{days_inclusive, format_date_iso, format_date_row_it};
+use crate::models::{ChartPoint, DailyRowItem, DailyUsage, PeriodPhase, PeriodSummary, SortMode};
 use crate::volume_parser::format_bytes_human;
 
 /// Builds a complete `PeriodSummary` for `[start_date, end_date]` inclusive from
-/// sparse per-day aggregates, filling missing days with zero usage.
+/// sparse per-day aggregates, filling missing days with zero usage. Without a `last_sync` no day
+/// counts as downloaded.
 pub fn build_period_summary_from_map(
     start_date: Date,
     end_date: Date,
     limit_gb: f64,
     by_date: &HashMap<Date, DailyUsage>,
     today: Date,
+    last_sync: Option<Date>,
 ) -> PeriodSummary {
     let mut daily = Vec::new();
     if end_date >= start_date {
@@ -41,23 +43,27 @@ pub fn build_period_summary_from_map(
 
     let total_bytes: u64 = daily.iter().map(|d| d.total_bytes).sum();
     let total_blocks: u64 = daily.iter().map(|d| d.block_count).sum();
-    let span_days = start_date
-        .until(end_date)
-        .map(|s| s.get_days())
-        .unwrap_or(0);
-    let total_days = (span_days + 1).max(1);
-
-    let (elapsed_days, remaining_days) = if today < start_date {
-        (0, total_days)
+    let total_days = days_inclusive(start_date, end_date).max(1);
+    let data_through = match last_sync {
+        Some(day) => day.min(today),
+        None => start_date.yesterday().unwrap_or(start_date).min(today),
+    };
+    let elapsed_days = days_inclusive(start_date, data_through.min(end_date));
+    let phase = if today < start_date {
+        PeriodPhase::Future
     } else if today > end_date {
-        (total_days, 0)
+        PeriodPhase::Past
     } else {
-        let elapsed = start_date.until(today).map(|s| s.get_days()).unwrap_or(0) + 1;
-        let remaining = today.until(end_date).map(|s| s.get_days()).unwrap_or(0);
-        (elapsed, remaining)
+        PeriodPhase::Current
+    };
+    let remaining_days = match phase {
+        PeriodPhase::Past => 0,
+        PeriodPhase::Current if elapsed_days == 0 => days_inclusive(today, end_date),
+        PeriodPhase::Current => (total_days - elapsed_days).max(1),
+        PeriodPhase::Future => total_days,
     };
 
-    // Strict `>` preserves Python `max()` first-element tie-breaking.
+    // Strict `>` keeps the earliest day on ties.
     let mut peak_day: Option<DailyUsage> = None;
     for item in &daily {
         if item.total_bytes > 0 {
@@ -78,6 +84,8 @@ pub fn build_period_summary_from_map(
         total_bytes,
         total_blocks,
         days: daily,
+        phase,
+        data_through,
         elapsed_days,
         total_days,
         remaining_days,
@@ -87,13 +95,14 @@ pub fn build_period_summary_from_map(
 
 /// Transforms daily usage into sorted/filtered rows for the daily detail table.
 pub fn build_daily_row_items(
-    days: &[DailyUsage],
-    today_iso: &str,
-    peak_iso: &str,
-    daily_budget_gb: f64,
+    summary: &PeriodSummary,
+    today: Date,
     sort_mode: SortMode,
     hide_zero_days: bool,
 ) -> Vec<DailyRowItem> {
+    let days = &summary.days;
+    let daily_budget_gb = summary.ideal_daily_budget_gb();
+    let peak_day = summary.peak_day.as_ref().map(|p| p.day);
     let mut filtered: Vec<&DailyUsage> = days
         .iter()
         .filter(|d| !hide_zero_days || d.total_bytes > 0)
@@ -114,20 +123,11 @@ pub fn build_daily_row_items(
     filtered
         .into_iter()
         .map(|item| {
-            let iso = format_date_iso(item.day);
-            let span = if !item.first_event_time.is_empty() && !item.last_event_time.is_empty() {
-                if item.first_event_time == item.last_event_time {
-                    item.first_event_time.clone()
-                } else {
-                    format!("{} – {}", item.first_event_time, item.last_event_time)
-                }
-            } else {
-                String::new()
-            };
-
             let blocks_label = if item.block_count == 0 {
-                if iso.as_str() > today_iso {
+                if item.day > today {
                     "In arrivo".to_string()
+                } else if item.day > summary.data_through {
+                    "Non sincronizzato".to_string()
                 } else {
                     "Nessun traffico".to_string()
                 }
@@ -145,36 +145,33 @@ pub fn build_daily_row_items(
             };
 
             DailyRowItem {
-                is_today: iso == today_iso,
-                is_peak: iso == peak_iso && item.total_bytes > 0,
+                is_today: item.day == today,
+                is_peak: Some(item.day) == peak_day,
                 over_budget: daily_budget_gb > 0.0 && gb > daily_budget_gb,
-                iso_date: iso,
+                iso_date: format_date_iso(item.day),
                 date_label: format_date_row_it(item.day),
-                short_label: format_date_short_it(item.day),
-                day_number: format!("{:02}", item.day.day()),
-                gb_value: (gb * 1000.0).round_ties_even() / 1000.0,
                 formatted_volume: format_bytes_human(item.total_bytes),
                 block_count: item.block_count,
                 blocks_label,
-                time_span: span,
                 ratio,
             }
         })
         .collect()
 }
 
-/// Builds chart points in chronological order matching `UiController._chart_points`.
-pub fn build_chart_points(days: &[DailyUsage], today_iso: &str, peak_iso: &str) -> Vec<ChartPoint> {
-    days.iter()
+/// Builds chart points in chronological order.
+pub fn build_chart_points(summary: &PeriodSummary, today: Date) -> Vec<ChartPoint> {
+    let peak_day = summary.peak_day.as_ref().map(|p| p.day);
+    summary
+        .days
+        .iter()
         .map(|item| {
-            let iso = format_date_iso(item.day);
             let gb = (item.total_gb() * 1000.0).round_ties_even() / 1000.0;
             ChartPoint {
-                is_today: iso == today_iso,
-                is_peak: iso == peak_iso && item.total_bytes > 0,
-                iso_date: iso,
+                is_today: item.day == today,
+                is_peak: Some(item.day) == peak_day,
+                iso_date: format_date_iso(item.day),
                 day_num: format!("{:02}", item.day.day()),
-                short_label: format_date_short_it(item.day),
                 full_label: format_date_row_it(item.day),
                 gb,
                 blocks: item.block_count,
@@ -183,7 +180,7 @@ pub fn build_chart_points(days: &[DailyUsage], today_iso: &str, peak_iso: &str) 
         .collect()
 }
 
-/// Renders the daily summary CSV matching Python `UsageStorage.export_period_csv` byte-for-byte.
+/// Renders the daily summary CSV.
 pub fn render_period_csv(daily: &[DailyUsage]) -> Result<String, csv::Error> {
     let mut wtr = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
@@ -252,6 +249,7 @@ mod tests {
             600.0,
             &by_date,
             d(2026, 11, 16),
+            Some(d(2026, 11, 16)),
         );
         assert_eq!(summary.total_days, 3);
         assert_eq!(summary.elapsed_days, 2);
@@ -264,20 +262,11 @@ mod tests {
         assert_eq!(summary.peak_day.as_ref().unwrap().day, d(2026, 11, 16));
         assert!(summary.remaining_gb() < 600.0);
 
-        let rows = build_daily_row_items(
-            &summary.days,
-            "2026-11-16",
-            "2026-11-16",
-            summary.ideal_daily_budget_gb(),
-            SortMode::DateDesc,
-            false,
-        );
+        let rows = build_daily_row_items(&summary, d(2026, 11, 16), SortMode::DateDesc, false);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].blocks_label, "In arrivo");
         assert_eq!(rows[1].blocks_label, "1 blocco");
-        assert_eq!(rows[1].time_span, "10:00");
         assert_eq!(rows[2].blocks_label, "2 blocchi");
-        assert_eq!(rows[2].time_span, "08:00 – 08:20");
 
         let csv_out = render_period_csv(&summary.days).unwrap();
         assert!(
@@ -288,5 +277,57 @@ mod tests {
         assert!(csv_out.contains("2026-11-15,0.3750,384.00,402653184,2,08:00,08:20\r\n"));
         assert!(csv_out.contains("2026-11-16,1.0000,1024.00,1073741824,1,10:00,10:00\r\n"));
         assert!(csv_out.contains("2026-11-17,0.0000,0.00,0,0,,\r\n"));
+    }
+
+    fn cycle(today: Date, last_sync: Option<Date>) -> PeriodSummary {
+        let usage = DailyUsage {
+            day: d(2026, 11, 28),
+            total_bytes: 140 * TimDefaults::BYTES_PER_GB,
+            block_count: 1,
+            first_event_time: "10:00".to_string(),
+            last_event_time: "10:00".to_string(),
+        };
+        build_period_summary_from_map(
+            d(2026, 11, 15),
+            d(2026, 12, 14),
+            600.0,
+            &HashMap::from([(usage.day, usage)]),
+            today,
+            last_sync,
+        )
+    }
+
+    #[test]
+    fn stale_data_does_not_dilute_average_or_hide_unsynced_days() {
+        let s = cycle(d(2026, 12, 2), Some(d(2026, 11, 28)));
+        assert_eq!((s.elapsed_days, s.remaining_days), (14, 16));
+        assert_eq!(s.avg_daily_gb(), 10.0);
+        assert_eq!(s.projected_total_gb(), 300.0);
+
+        let rows = build_daily_row_items(&s, d(2026, 12, 2), SortMode::DateAsc, false);
+        let label = |iso: &str| {
+            let row = rows.iter().find(|r| r.iso_date == iso).unwrap();
+            row.blocks_label.clone()
+        };
+        assert_eq!(label("2026-11-27"), "Nessun traffico");
+        assert_eq!(label("2026-11-29"), "Non sincronizzato");
+        assert_eq!(label("2026-12-03"), "In arrivo");
+    }
+
+    #[test]
+    fn last_day_is_still_running_and_next_day_is_past() {
+        let last = cycle(d(2026, 12, 14), Some(d(2026, 12, 14)));
+        assert_eq!((last.phase, last.remaining_days), (PeriodPhase::Current, 1));
+        assert_eq!(last.daily_allowance_remaining_gb(), 460.0);
+
+        let after = cycle(d(2026, 12, 15), Some(d(2026, 12, 15)));
+        assert_eq!((after.phase, after.remaining_days), (PeriodPhase::Past, 0));
+    }
+
+    #[test]
+    fn cycle_never_synced_has_no_elapsed_days() {
+        let s = cycle(d(2026, 11, 20), Some(d(2026, 11, 10)));
+        assert_eq!((s.elapsed_days, s.remaining_days), (0, 25));
+        assert_eq!(cycle(d(2026, 11, 20), None).elapsed_days, 0);
     }
 }

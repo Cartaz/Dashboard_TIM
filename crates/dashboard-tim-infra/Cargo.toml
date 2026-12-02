@@ -13,6 +13,7 @@ jiff.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

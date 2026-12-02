@@ -1,8 +1,9 @@
 //! SQLite local storage for MyTIM data movements, renewals, SIM lines, and sync metadata.
-//! 100% schema- and behavior-compatible with Python `core/storage.py`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use dashboard_tim_core::date_ranges::{format_date_iso, parse_iso_date};
@@ -55,31 +56,32 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
 );
 "#;
 
+trait DbResult<T> {
+    fn db(self) -> Result<T, DashboardError>;
+}
+
+impl<T> DbResult<T> for rusqlite::Result<T> {
+    fn db(self) -> Result<T, DashboardError> {
+        self.map_err(|e| DashboardError::Storage(e.to_string()))
+    }
+}
+
 #[derive(Clone)]
 pub struct UsageStorage {
-    path: PathBuf,
     conn: Arc<Mutex<Connection>>,
 }
 
 impl UsageStorage {
-    pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, DashboardError> {
-        let path = db_path.into();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| DashboardError::Io(e.to_string()))?;
-        }
-        let conn = Connection::open(&path).map_err(|e| DashboardError::Storage(e.to_string()))?;
+    pub fn open(path: &Path) -> Result<Self, DashboardError> {
+        let conn = Connection::open(path).db()?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        conn.execute_batch(SCHEMA_SQL)
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+            .db()?;
+        conn.execute_batch(SCHEMA_SQL).db()?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))
+            .map_err(|e| DashboardError::Io(e.to_string()))?;
         Ok(Self {
-            path,
             conn: Arc::new(Mutex::new(conn)),
         })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DashboardError> {
@@ -95,9 +97,7 @@ impl UsageStorage {
         }
         let now_iso = Zoned::now().strftime("%Y-%m-%dT%H:%M:%S").to_string();
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+        let tx = conn.transaction().db()?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -109,7 +109,7 @@ impl UsageStorage {
                          active = excluded.active,
                          updated_at = excluded.updated_at",
                 )
-                .map_err(|e| DashboardError::Storage(e.to_string()))?;
+                .db()?;
             for line in valid {
                 stmt.execute(params![
                     line.msisdn,
@@ -118,11 +118,10 @@ impl UsageStorage {
                     if line.active { 1i64 } else { 0i64 },
                     now_iso
                 ])
-                .map_err(|e| DashboardError::Storage(e.to_string()))?;
+                .db()?;
             }
         }
-        tx.commit()
-            .map_err(|e| DashboardError::Storage(e.to_string()))
+        tx.commit().db()
     }
 
     pub fn list_sim_lines(&self) -> Result<Vec<SimLine>, DashboardError> {
@@ -133,7 +132,7 @@ impl UsageStorage {
                  FROM sim_lines
                  ORDER BY active DESC, msisdn ASC",
             )
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+            .db()?;
         let rows = stmt
             .query_map([], |row| {
                 let active_int: i64 = row.get(3)?;
@@ -144,22 +143,16 @@ impl UsageStorage {
                     active: active_int != 0,
                 })
             })
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| DashboardError::Storage(e.to_string()))?);
-        }
-        Ok(out)
+            .db()?;
+        rows.collect::<rusqlite::Result<_>>().db()
     }
 
-    pub fn upsert_movements(&self, movements: &[DataMovement]) -> Result<usize, DashboardError> {
+    pub fn upsert_movements(&self, movements: &[DataMovement]) -> Result<(), DashboardError> {
         if movements.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+        let tx = conn.transaction().db()?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -174,7 +167,7 @@ impl UsageStorage {
                         amount = excluded.amount,
                         source_profile = excluded.source_profile",
                 )
-                .map_err(|e| DashboardError::Storage(e.to_string()))?;
+                .db()?;
             for m in movements {
                 stmt.execute(params![
                     m.msisdn,
@@ -187,22 +180,18 @@ impl UsageStorage {
                     m.occurrence_index as i64,
                     m.source_profile
                 ])
-                .map_err(|e| DashboardError::Storage(e.to_string()))?;
+                .db()?;
             }
         }
-        tx.commit()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        Ok(movements.len())
+        tx.commit().db()
     }
 
-    pub fn upsert_renewals(&self, renewals: &[RenewalEvent]) -> Result<usize, DashboardError> {
+    pub fn upsert_renewals(&self, renewals: &[RenewalEvent]) -> Result<(), DashboardError> {
         if renewals.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+        let tx = conn.transaction().db()?;
         {
             let mut stmt = tx
                 .prepare_cached(
@@ -211,7 +200,7 @@ impl UsageStorage {
                      ON CONFLICT(msisdn, event_datetime, description)
                      DO UPDATE SET amount = excluded.amount",
                 )
-                .map_err(|e| DashboardError::Storage(e.to_string()))?;
+                .db()?;
             for r in renewals {
                 stmt.execute(params![
                     r.msisdn,
@@ -220,26 +209,24 @@ impl UsageStorage {
                     r.description,
                     r.amount
                 ])
-                .map_err(|e| DashboardError::Storage(e.to_string()))?;
+                .db()?;
             }
         }
-        tx.commit()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        Ok(renewals.len())
+        tx.commit().db()
     }
 
-    pub fn latest_renewal(&self, msisdn: &str) -> Result<Option<RenewalEvent>, DashboardError> {
+    /// All stored renewals of a line, newest first.
+    pub fn renewals(&self, msisdn: &str) -> Result<Vec<RenewalEvent>, DashboardError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT msisdn, event_datetime, event_date, description, amount
                  FROM renewals
                  WHERE msisdn = ?1
-                 ORDER BY event_datetime DESC
-                 LIMIT 1",
+                 ORDER BY event_datetime DESC",
             )
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        stmt.query_row(params![msisdn], |row| {
+            .db()?;
+        stmt.query_map(params![msisdn], |row| {
             Ok(RenewalEvent {
                 msisdn: row.get(0)?,
                 event_datetime: row.get(1)?,
@@ -248,48 +235,53 @@ impl UsageStorage {
                 amount: row.get(4)?,
             })
         })
-        .optional()
-        .map_err(|e| DashboardError::Storage(e.to_string()))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()
     }
 
-    pub fn set_metadata(&self, key: &str, value: &str) -> Result<(), DashboardError> {
+    pub fn set_last_sync(&self, msisdn: &str, value: &str) -> Result<(), DashboardError> {
+        self.set_metadata(&format!("last_sync_at:{msisdn}"), value)
+    }
+
+    /// Last completed sync of a line (`DD/MM/YYYY HH:MM`), or the single value shared by all
+    /// lines that versions up to 2.0.0 stored, until any line has its own.
+    pub fn last_sync(&self, msisdn: &str) -> Result<String, DashboardError> {
+        let conn = self.lock_conn()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM sync_metadata
+                 WHERE key = 'last_sync_at:' || ?1
+                    OR (key = 'last_sync_at' AND NOT EXISTS (
+                        SELECT 1 FROM sync_metadata WHERE key LIKE 'last_sync_at:%'))",
+                params![msisdn],
+                |row| row.get(0),
+            )
+            .optional()
+            .db()?;
+        Ok(value.unwrap_or_default())
+    }
+
+    fn set_metadata(&self, key: &str, value: &str) -> Result<(), DashboardError> {
         let conn = self.lock_conn()?;
         conn.execute(
             "INSERT INTO sync_metadata (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )
-        .map_err(|e| DashboardError::Storage(e.to_string()))?;
+        .db()?;
         Ok(())
     }
 
-    pub fn get_metadata(&self, key: &str, default: &str) -> Result<String, DashboardError> {
+    pub fn count_movements(&self, msisdn: &str) -> Result<u64, DashboardError> {
         let conn = self.lock_conn()?;
-        let val: Option<String> = conn
+        let count: i64 = conn
             .query_row(
-                "SELECT value FROM sync_metadata WHERE key = ?1",
-                params![key],
+                "SELECT COUNT(*) FROM data_movements WHERE msisdn = ?1",
+                params![msisdn],
                 |row| row.get(0),
             )
-            .optional()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        Ok(val.unwrap_or_else(|| default.to_string()))
-    }
-
-    pub fn count_movements(&self, msisdn: Option<&str>) -> Result<u64, DashboardError> {
-        let conn = self.lock_conn()?;
-        let count: i64 = match msisdn {
-            Some(m) if !m.is_empty() => conn
-                .query_row(
-                    "SELECT COUNT(*) FROM data_movements WHERE msisdn = ?1",
-                    params![m],
-                    |row| row.get(0),
-                )
-                .map_err(|e| DashboardError::Storage(e.to_string()))?,
-            _ => conn
-                .query_row("SELECT COUNT(*) FROM data_movements", [], |row| row.get(0))
-                .map_err(|e| DashboardError::Storage(e.to_string()))?,
-        };
+            .db()?;
         Ok(count.max(0) as u64)
     }
 
@@ -307,7 +299,7 @@ impl UsageStorage {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+            .db()?;
         match row {
             Some((Some(min_s), Some(max_s))) => {
                 Ok((parse_iso_date(&min_s), parse_iso_date(&max_s)))
@@ -343,7 +335,7 @@ impl UsageStorage {
                  GROUP BY event_date
                  ORDER BY event_date ASC",
             )
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+            .db()?;
 
         let rows = stmt
             .query_map(params![msisdn, start_iso, end_iso], |row| {
@@ -360,12 +352,12 @@ impl UsageStorage {
                     last_time.unwrap_or_default(),
                 ))
             })
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
+            .db()?;
 
         let mut by_date = HashMap::new();
         for item in rows {
             let (date_str, total_bytes, block_count, first_event_time, last_event_time) =
-                item.map_err(|e| DashboardError::Storage(e.to_string()))?;
+                item.db()?;
             if let Some(day) = parse_iso_date(&date_str) {
                 by_date.insert(
                     day,
@@ -389,22 +381,28 @@ impl UsageStorage {
         end_date: Date,
         limit_gb: f64,
         today: Date,
+        last_sync: Option<Date>,
     ) -> Result<PeriodSummary, DashboardError> {
         let by_date = self.query_daily_usage_map(msisdn, start_date, end_date)?;
         Ok(build_period_summary_from_map(
-            start_date, end_date, limit_gb, &by_date, today,
+            start_date, end_date, limit_gb, &by_date, today, last_sync,
         ))
     }
 
+    /// Exports the downloaded days of the period; returns how many.
     pub fn export_period_csv(
         &self,
         msisdn: &str,
         start_date: Date,
         end_date: Date,
+        last_sync: Option<Date>,
         output_path: &Path,
     ) -> Result<usize, DashboardError> {
         let today = Zoned::now().date();
-        let summary = self.build_period_summary(msisdn, start_date, end_date, 0.0, today)?;
+        let mut summary =
+            self.build_period_summary(msisdn, start_date, end_date, 0.0, today, last_sync)?;
+        let through = summary.data_through;
+        summary.days.retain(|usage| usage.day <= through);
         let csv_content =
             render_period_csv(&summary.days).map_err(|e| DashboardError::Io(e.to_string()))?;
         atomic_write_bytes(output_path, csv_content.as_bytes(), 0o644)
@@ -412,37 +410,22 @@ impl UsageStorage {
         Ok(summary.days.len())
     }
 
-    pub fn clear_all_data(&self) -> Result<(), DashboardError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction()
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM data_movements", [])
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM renewals", [])
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM sim_lines", [])
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        tx.execute("DELETE FROM sync_metadata", [])
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        tx.commit()
-            .map_err(|e| DashboardError::Storage(e.to_string()))
+    /// Writes a consistent copy of the database to `path`, which must not exist yet.
+    pub fn backup_to(&self, path: &Path) -> Result<(), DashboardError> {
+        let conn = self.lock_conn()?;
+        conn.execute("VACUUM INTO ?1", params![path.to_string_lossy()])
+            .db()?;
+        fs::set_permissions(path, Permissions::from_mode(0o600))
+            .map_err(|e| DashboardError::Io(e.to_string()))
     }
 
-    pub fn load_raw_movements_for_bench(
-        &self,
-    ) -> Result<Vec<(String, String, String, f64)>, DashboardError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT event_datetime, volume_raw, description, amount FROM data_movements")
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .map_err(|e| DashboardError::Storage(e.to_string()))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| DashboardError::Storage(e.to_string()))?);
-        }
-        Ok(out)
+    pub fn clear_all_data(&self) -> Result<(), DashboardError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().db()?;
+        tx.execute("DELETE FROM data_movements", []).db()?;
+        tx.execute("DELETE FROM renewals", []).db()?;
+        tx.execute("DELETE FROM sim_lines", []).db()?;
+        tx.execute("DELETE FROM sync_metadata", []).db()?;
+        tx.commit().db()
     }
 }

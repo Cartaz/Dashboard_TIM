@@ -3,11 +3,11 @@
 use crate::constants::TimDefaults;
 
 /// Parses a MyTIM volume string (e.g. "192.01 MB", "536.78 KB", "260 B", "192,01 MB") into bytes.
-/// Uses `round_ties_even` for 100% parity with Python's `round(value * multiplier)`.
-pub fn parse_volume_to_bytes(raw: &str) -> u64 {
+/// Returns `None` when the text is not a volume, so callers never mistake it for zero traffic.
+pub fn parse_volume_to_bytes(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return 0;
+        return None;
     }
 
     let bytes = trimmed.as_bytes();
@@ -19,7 +19,7 @@ pub fn parse_volume_to_bytes(raw: &str) -> u64 {
         i += 1;
     }
     if i == int_start {
-        return 0;
+        return None;
     }
 
     // Optional decimal separator ('.' or ',') followed by at least one digit
@@ -32,7 +32,7 @@ pub fn parse_volume_to_bytes(raw: &str) -> u64 {
             i += 1;
         }
         if i == frac_start {
-            return 0;
+            return None;
         }
     }
     let num_end = i;
@@ -48,7 +48,7 @@ pub fn parse_volume_to_bytes(raw: &str) -> u64 {
         i += 1;
     }
     if i == unit_start || i != bytes.len() {
-        return 0;
+        return None;
     }
 
     let unit = &trimmed[unit_start..];
@@ -66,7 +66,7 @@ pub fn parse_volume_to_bytes(raw: &str) -> u64 {
     } else if unit.eq_ignore_ascii_case("TB") || unit.eq_ignore_ascii_case("TIB") {
         TimDefaults::BYTES_PER_TB
     } else {
-        return 0;
+        return None;
     };
 
     let num_slice = &trimmed[..num_end];
@@ -74,24 +74,24 @@ pub fn parse_volume_to_bytes(raw: &str) -> u64 {
         let normalized = num_slice.replace(',', ".");
         match normalized.parse::<f64>() {
             Ok(v) => v,
-            Err(_) => return 0,
+            Err(_) => return None,
         }
     } else {
         match num_slice.parse::<f64>() {
             Ok(v) => v,
-            Err(_) => return 0,
+            Err(_) => return None,
         }
     };
 
     if !parsed.is_finite() || parsed < 0.0 {
-        return 0;
+        return None;
     }
 
     let scaled = parsed * (multiplier as f64);
-    if !scaled.is_finite() || scaled <= 0.0 {
-        return 0;
+    if !scaled.is_finite() {
+        return None;
     }
-    scaled.round_ties_even() as u64
+    Some(scaled.round_ties_even() as u64)
 }
 
 /// Formats a byte count into Italian human-readable units (GB/MB/KB/B).
@@ -155,25 +155,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_units_parity() {
-        assert_eq!(parse_volume_to_bytes("260 B"), 260);
-        assert_eq!(parse_volume_to_bytes("1 KB"), 1024);
-        assert_eq!(parse_volume_to_bytes("192.00 MB"), 192 * 1024 * 1024);
+    fn parse_units() {
+        assert_eq!(parse_volume_to_bytes("260 B"), Some(260));
+        assert_eq!(parse_volume_to_bytes("1 KB"), Some(1024));
+        assert_eq!(parse_volume_to_bytes("192.00 MB"), Some(192 * 1024 * 1024));
         assert_eq!(
             parse_volume_to_bytes("192,01 MB"),
-            (192.01_f64 * 1024.0 * 1024.0).round_ties_even() as u64
+            Some((192.01_f64 * 1024.0 * 1024.0).round_ties_even() as u64)
         );
         assert_eq!(
             parse_volume_to_bytes("1.50 GB"),
-            (1.5_f64 * 1024.0 * 1024.0 * 1024.0).round_ties_even() as u64
+            Some((1.5_f64 * 1024.0 * 1024.0 * 1024.0).round_ties_even() as u64)
         );
-        assert_eq!(parse_volume_to_bytes(""), 0);
-        assert_eq!(parse_volume_to_bytes("invalid"), 0);
-        assert_eq!(parse_volume_to_bytes("-5 MB"), 0);
-        assert_eq!(parse_volume_to_bytes("1. TB"), 0);
+        assert_eq!(parse_volume_to_bytes(""), None);
+        assert_eq!(parse_volume_to_bytes("invalid"), None);
+        assert_eq!(parse_volume_to_bytes("1.234,56 MB"), None);
+        assert_eq!(parse_volume_to_bytes("0 B"), Some(0));
+        assert_eq!(parse_volume_to_bytes("-5 MB"), None);
+        assert_eq!(parse_volume_to_bytes("1. TB"), None);
         assert_eq!(
             parse_volume_to_bytes("2.50 MiB"),
-            (2.5_f64 * 1024.0 * 1024.0) as u64
+            Some((2.5_f64 * 1024.0 * 1024.0) as u64)
         );
     }
 

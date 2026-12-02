@@ -1,4 +1,4 @@
-//! Exact visual tokens matching `ui/qml/Theme.qml` on top of `suite_ui::ThemeTokens`.
+//! Visual tokens on top of `suite_ui::ThemeTokens`.
 
 use iced::Color;
 use suite_ui::ThemeTokens;
