@@ -305,6 +305,13 @@ impl TimBrowserAuth {
                                 continue;
                             }
                         }
+                        let token = if silent {
+                            token
+                        } else {
+                            // MyTIM may replace the token right after the login completes.
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            self.fetch_auth_token(&page.ws_url).await.unwrap_or(token)
+                        };
                         let prev = load_saved_session(&self.session_path);
                         let session = SavedSession {
                             auth_token: token,

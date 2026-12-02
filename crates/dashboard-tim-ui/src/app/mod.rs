@@ -282,7 +282,8 @@ impl DashboardTimApp {
 
     /// The visible cycle is running but days have passed since the last sync.
     fn is_stale(&self) -> bool {
-        self.summary.phase == PeriodPhase::Current
+        self.has_data
+            && self.summary.phase == PeriodPhase::Current
             && self.summary.data_through < Zoned::now().date()
     }
 
@@ -363,9 +364,7 @@ impl DashboardTimApp {
             }
             None => String::new(),
         };
-        // An interrupted sync stores movements without updating the sync date.
-        let last_sync = self.last_sync_at.get(..10).and_then(parse_user_date);
-        let covered_to = last_sync.max(self.data_bounds.1);
+        let covered_to = self.covered_to();
         self.summary = self.storage.build_period_summary(
             &self.msisdn,
             self.start_date,
@@ -375,6 +374,12 @@ impl DashboardTimApp {
             covered_to,
         )?;
         Ok(())
+    }
+
+    /// Last downloaded day. An interrupted sync stores movements without a new sync date.
+    fn covered_to(&self) -> Option<Date> {
+        let last_sync = self.last_sync_at.get(..10).and_then(parse_user_date);
+        last_sync.max(self.data_bounds.1)
     }
 
     fn rebuild_rows(&mut self) {
@@ -638,7 +643,9 @@ impl DashboardTimApp {
             Message::SyncNow => self.start_sync_task(false),
             Message::LoginAndSync => self.start_sync_task(true),
             Message::SyncProgress(text) => {
-                self.sync_status_text = text;
+                if !self.sync_cancel.is_cancelled() {
+                    self.sync_status_text = text;
+                }
                 Task::none()
             }
             Message::CancelSync => {
@@ -668,17 +675,20 @@ impl DashboardTimApp {
                     (Ok(_), Err(err)) => {
                         self.show_toast("Impostazioni non salvate", err.to_string(), true)
                     }
-                    (Ok(result), Ok(())) if !result.warnings.is_empty() => self.show_toast(
-                        "Sincronizzazione parziale",
-                        result.warnings.join(" "),
-                        true,
-                    ),
                     (Ok(result), Ok(())) => {
-                        let mut text = format!(
-                            "{} blocchi TIM elaborati per {}.",
-                            result.events_fetched,
-                            format_msisdn(&result.msisdn)
-                        );
+                        let partial = !result.warnings.is_empty();
+                        let (title, mut text) = if partial {
+                            ("Sincronizzazione parziale", result.warnings.join(" "))
+                        } else {
+                            (
+                                "Sincronizzazione completata",
+                                format!(
+                                    "{} blocchi TIM elaborati per {}.",
+                                    result.events_fetched,
+                                    format_msisdn(&result.msisdn)
+                                ),
+                            )
+                        };
                         if self.settings.auto_detect_renewal_day
                             && result.renewal == RenewalDetection::Ambiguous
                         {
@@ -686,7 +696,7 @@ impl DashboardTimApp {
                                 " Più offerte con rinnovi diversi: imposta il giorno a mano.",
                             );
                         }
-                        self.show_toast("Sincronizzazione completata", text, false)
+                        self.show_toast(title, text, partial)
                     }
                 }
             }
@@ -710,6 +720,7 @@ impl DashboardTimApp {
                     &msisdn,
                     self.start_date,
                     self.end_date,
+                    self.covered_to(),
                     &output_path,
                 ) {
                     Ok(count) => self.show_toast(

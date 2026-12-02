@@ -80,9 +80,9 @@ fn require_ok(payload: &Value) -> Result<&serde_json::Map<String, Value>, Dashbo
 }
 
 /// Extracts `(dati_event_count, boundary_cr_str)` from an `AGGR` payload.
-/// `Ok(None)` means there are no DATI events; a non-OK status is an error.
+/// `Ok(None)` means there are no DATI events; a non-OK status is `Unavailable`.
 pub fn extract_aggr_dati_info(aggr: &Value) -> Result<Option<(usize, String)>, DashboardError> {
-    let obj = require_ok(aggr)?;
+    let obj = require_ok(aggr).map_err(|e| DashboardError::Unavailable(e.to_string()))?;
 
     let mut dati_events = 0usize;
     if let Some(movements) = obj.get("movements").and_then(Value::as_array) {
@@ -277,8 +277,8 @@ fn same_renewal_day(a: Date, b: Date) -> bool {
 ///
 /// A line can renew several offers (e.g. base plan and data add-on). When another offer renewed
 /// on a different day in the two months before the latest event, the choice is the user's. A
-/// renewal on the last day of a short month is clamped, so the highest day seen for that offer
-/// wins.
+/// renewal on the last day of a short month is clamped, so the highest recent day of that
+/// offer wins.
 pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> RenewalDetection {
     let Some((latest, latest_date)) = newest_first
         .first()
@@ -294,9 +294,12 @@ pub fn detect_renewal_day(newest_first: &[RenewalEvent]) -> RenewalDetection {
         let Some(date) = parse_iso_date(&event.event_date) else {
             continue;
         };
+        if date < recent_from {
+            continue;
+        }
         if event.description == latest.description {
             same_offer_max = same_offer_max.max(date.day());
-        } else if date >= recent_from && !same_renewal_day(date, latest_date) {
+        } else if !same_renewal_day(date, latest_date) {
             return RenewalDetection::Ambiguous;
         }
     }
@@ -472,6 +475,13 @@ mod tests {
 
         let moved = [renewal("2027-03-15", "base"), renewal("2027-01-30", "base")];
         assert_eq!(detect_renewal_day(&moved), RenewalDetection::Day(15));
+
+        let moved_to_30 = [
+            renewal("2026-09-30", "base"),
+            renewal("2026-08-30", "base"),
+            renewal("2026-03-31", "base"),
+        ];
+        assert_eq!(detect_renewal_day(&moved_to_30), RenewalDetection::Day(30));
 
         let two = [renewal("2026-11-15", "giga"), renewal("2026-10-30", "base")];
         assert_eq!(detect_renewal_day(&two), RenewalDetection::Ambiguous);

@@ -92,6 +92,7 @@ fn main() -> iced::Result {
         Ok(ready) => ready,
         Err(err) => {
             error!("Avvio non riuscito: {err}");
+            eprintln!("Avvio non riuscito: {err}");
             return startup_error::run(err.to_string());
         }
     };

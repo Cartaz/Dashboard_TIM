@@ -9,7 +9,8 @@ use crate::models::{ChartPoint, DailyRowItem, DailyUsage, PeriodPhase, PeriodSum
 use crate::volume_parser::format_bytes_human;
 
 /// Builds a complete `PeriodSummary` for `[start_date, end_date]` inclusive from
-/// sparse per-day aggregates, filling missing days with zero usage.
+/// sparse per-day aggregates, filling missing days with zero usage. Without a `last_sync` no day
+/// counts as downloaded.
 pub fn build_period_summary_from_map(
     start_date: Date,
     end_date: Date,
@@ -43,7 +44,10 @@ pub fn build_period_summary_from_map(
     let total_bytes: u64 = daily.iter().map(|d| d.total_bytes).sum();
     let total_blocks: u64 = daily.iter().map(|d| d.block_count).sum();
     let total_days = days_inclusive(start_date, end_date).max(1);
-    let data_through = last_sync.unwrap_or(today).min(today);
+    let data_through = match last_sync {
+        Some(day) => day.min(today),
+        None => start_date.yesterday().unwrap_or(start_date).min(today),
+    };
     let elapsed_days = days_inclusive(start_date, data_through.min(end_date));
     let phase = if today < start_date {
         PeriodPhase::Future
@@ -245,7 +249,7 @@ mod tests {
             600.0,
             &by_date,
             d(2026, 11, 16),
-            None,
+            Some(d(2026, 11, 16)),
         );
         assert_eq!(summary.total_days, 3);
         assert_eq!(summary.elapsed_days, 2);
@@ -312,11 +316,11 @@ mod tests {
 
     #[test]
     fn last_day_is_still_running_and_next_day_is_past() {
-        let last = cycle(d(2026, 12, 14), None);
+        let last = cycle(d(2026, 12, 14), Some(d(2026, 12, 14)));
         assert_eq!((last.phase, last.remaining_days), (PeriodPhase::Current, 1));
         assert_eq!(last.daily_allowance_remaining_gb(), 460.0);
 
-        let after = cycle(d(2026, 12, 15), None);
+        let after = cycle(d(2026, 12, 15), Some(d(2026, 12, 15)));
         assert_eq!((after.phase, after.remaining_days), (PeriodPhase::Past, 0));
     }
 
@@ -324,5 +328,6 @@ mod tests {
     fn cycle_never_synced_has_no_elapsed_days() {
         let s = cycle(d(2026, 11, 20), Some(d(2026, 11, 10)));
         assert_eq!((s.elapsed_days, s.remaining_days), (0, 25));
+        assert_eq!(cycle(d(2026, 11, 20), None).elapsed_days, 0);
     }
 }

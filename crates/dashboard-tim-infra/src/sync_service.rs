@@ -34,12 +34,14 @@ where
     F: FnMut(&str),
 {
     let auth = TimBrowserAuth::new(paths.browser_profile_dir(), paths.session_file());
+    let saved = load_saved_session(&paths.session_file());
     let mut rejected_token = None;
 
     if request.force_login {
+        // Reconnecting with the same token would only repeat the failure that led here.
+        rejected_token = saved.has_token().then_some(saved.auth_token);
         on_progress("Apro il browser su MyTIM per l'accesso…");
     } else {
-        let saved = load_saved_session(&paths.session_file());
         if saved.has_token() {
             on_progress("Connessione rapida alle API MyTIM…");
             let client = TimApiClient::new(&saved.auth_token)?;
@@ -123,7 +125,10 @@ where
     )?;
 
     let has_existing = storage.count_movements(&msisdn)? > 0;
-    let profiles: &[&str] = if request.full_history || !has_existing {
+    // The quick profile only covers the latest weeks: older gaps need the history ones.
+    let this_month = Zoned::now().strftime("%m/%Y").to_string();
+    let synced_this_month = storage.last_sync(&msisdn)?.get(3..10) == Some(this_month.as_str());
+    let profiles: &[&str] = if request.full_history || !has_existing || !synced_this_month {
         TimDefaults::DEFAULT_PROFILES
     } else {
         TimDefaults::QUICK_PROFILES
@@ -133,7 +138,8 @@ where
     let mut skipped = 0usize;
     let mut warnings = Vec::new();
 
-    for (idx, prof) in profiles.iter().enumerate() {
+    // Oldest first, so an interrupted sync leaves no hole behind the newest stored day.
+    for (idx, prof) in profiles.iter().rev().enumerate() {
         let label = match *prof {
             "PROF16" => "Ultimi 30 giorni",
             "PROF17" => "Mese precedente",
@@ -158,10 +164,9 @@ where
                     ));
                 }
             }
-            // The most recent profile is the point of the sync; the older ones only fill history.
-            Err(DashboardError::Api(msg)) if idx > 0 => {
-                warn!("Profilo {prof} non scaricato: {msg}");
-                warnings.push(format!("{label}: {msg}"));
+            // A young line has no older months; the current profile must always answer.
+            Err(DashboardError::Unavailable(msg)) if *prof != "PROF16" => {
+                warn!("Profilo {prof} non disponibile: {msg}");
             }
             Err(other) => return Err(other),
         }

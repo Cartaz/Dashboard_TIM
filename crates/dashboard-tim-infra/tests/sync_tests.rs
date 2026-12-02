@@ -86,11 +86,11 @@ async fn sync(responses: Vec<Value>) -> Run {
 async fn complete_sync_stores_data_and_never_writes_settings() {
     let run = sync(vec![
         lines(),
+        empty(),
+        empty(),
         aggr(2),
         page(2, "10:00:00", "192.00 MB"),
         page(2, "10:20:00", "192.00 MB"),
-        empty(),
-        empty(),
         renewals("2026-11-15"),
         empty(),
     ])
@@ -112,8 +112,8 @@ async fn complete_sync_stores_data_and_never_writes_settings() {
 
 #[tokio::test]
 async fn error_status_on_current_profile_fails_the_sync() {
-    let run = sync(vec![lines(), ko()]).await;
-    assert!(matches!(run.result, Err(DashboardError::Api(_))));
+    let run = sync(vec![lines(), empty(), empty(), ko()]).await;
+    assert!(matches!(run.result, Err(DashboardError::Unavailable(_))));
     assert_eq!(run.storage.last_sync(LINE).unwrap(), "");
 }
 
@@ -148,21 +148,28 @@ async fn repeated_page_is_not_stored_as_new_traffic() {
 }
 
 #[tokio::test]
-async fn failing_history_and_unreadable_rows_are_reported() {
+async fn missing_history_is_normal_and_unreadable_rows_are_reported() {
     let run = sync(vec![
         lines(),
+        ko(),
+        empty(),
         aggr(2),
         page(2, "10:00:00", "192.00 MB"),
         page(2, "10:20:00", "mezzo giga"),
-        ko(),
-        empty(),
         empty(),
         empty(),
     ])
     .await;
     let result = run.result.unwrap();
     assert_eq!(result.events_fetched, 1);
-    assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+}
+
+#[tokio::test]
+async fn interrupted_history_does_not_count_as_synced() {
+    let run = sync(vec![lines(), aggr(1), ko()]).await;
+    assert!(run.result.is_err());
+    assert_eq!(run.storage.last_sync(LINE).unwrap(), "");
 }
 
 #[tokio::test]

@@ -11,6 +11,9 @@ pub enum DashboardError {
     Auth(String),
     #[error("{0}")]
     Api(String),
+    /// MyTIM answered, but says it has no data for the request.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("Operazione annullata.")]
     Cancelled,
     #[error("{0}")]

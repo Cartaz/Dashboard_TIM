@@ -389,15 +389,20 @@ impl UsageStorage {
         ))
     }
 
+    /// Exports the downloaded days of the period; returns how many.
     pub fn export_period_csv(
         &self,
         msisdn: &str,
         start_date: Date,
         end_date: Date,
+        last_sync: Option<Date>,
         output_path: &Path,
     ) -> Result<usize, DashboardError> {
         let today = Zoned::now().date();
-        let summary = self.build_period_summary(msisdn, start_date, end_date, 0.0, today, None)?;
+        let mut summary =
+            self.build_period_summary(msisdn, start_date, end_date, 0.0, today, last_sync)?;
+        let through = summary.data_through;
+        summary.days.retain(|usage| usage.day <= through);
         let csv_content =
             render_period_csv(&summary.days).map_err(|e| DashboardError::Io(e.to_string()))?;
         atomic_write_bytes(output_path, csv_content.as_bytes(), 0o644)

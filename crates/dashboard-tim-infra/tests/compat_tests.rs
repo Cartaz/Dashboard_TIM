@@ -80,7 +80,7 @@ fn storage_deduplication_aggregation_csv_and_renewals() {
             d(2026, 11, 17),
             600.0,
             d(2026, 11, 16),
-            None,
+            Some(d(2026, 11, 16)),
         )
         .unwrap();
     assert_eq!(summary.total_days, 3);
@@ -96,9 +96,15 @@ fn storage_deduplication_aggregation_csv_and_renewals() {
 
     let csv_path = dir.path().join("export.csv");
     let written = storage
-        .export_period_csv("3330000000", d(2026, 11, 15), d(2026, 11, 17), &csv_path)
+        .export_period_csv(
+            "3330000000",
+            d(2026, 11, 15),
+            d(2026, 11, 17),
+            Some(d(2026, 11, 16)),
+            &csv_path,
+        )
         .unwrap();
-    assert_eq!(written, 3);
+    assert_eq!(written, 2, "days never downloaded are not zeros");
     let csv_text = std::fs::read_to_string(&csv_path).unwrap();
     assert!(csv_text.contains("2026-11-15"));
 
