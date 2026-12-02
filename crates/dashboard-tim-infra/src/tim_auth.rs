@@ -1,7 +1,6 @@
 //! Pure-Rust MyTIM browser authentication driving system Chromium over Chrome DevTools Protocol (CDP).
-//! Zero Python/Playwright runtime required; reuses the exact same `~/.local/share/dashboard-tim/browser-profile`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -9,12 +8,13 @@ use dashboard_tim_core::constants::TimDefaults;
 use dashboard_tim_core::models::{DashboardError, SavedSession};
 use futures_util::{SinkExt, StreamExt};
 use jiff::Zoned;
+use rustix::process::{Pid, Signal, kill_process};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::session::{load_saved_session, save_session};
 
@@ -58,16 +58,44 @@ fn find_system_chromium() -> Option<PathBuf> {
     None
 }
 
+/// The site the browser logs into. Only tests use something other than MyTIM.
+#[derive(Debug, Clone)]
+pub struct LoginSite {
+    pub start_url: String,
+    /// Pages whose URL contains this are considered logged in once the token cookie exists.
+    pub host: String,
+    pub cookie_urls: Vec<String>,
+}
+
+impl Default for LoginSite {
+    fn default() -> Self {
+        Self {
+            start_url: TimDefaults::MYTIM_TRAFFIC_URL.to_string(),
+            host: "mytim.tim.it".to_string(),
+            cookie_urls: vec![
+                TimDefaults::MYTIM_ORIGIN.to_string(),
+                TimDefaults::API_BASE_URL.to_string(),
+            ],
+        }
+    }
+}
+
 pub struct TimBrowserAuth {
     profile_dir: PathBuf,
     session_path: PathBuf,
+    site: LoginSite,
 }
 
 impl TimBrowserAuth {
     pub fn new(profile_dir: PathBuf, session_path: PathBuf) -> Self {
+        Self::with_site(profile_dir, session_path, LoginSite::default())
+    }
+
+    pub fn with_site(profile_dir: PathBuf, session_path: PathBuf, site: LoginSite) -> Self {
         Self {
             profile_dir,
             session_path,
+            site,
         }
     }
 
@@ -98,7 +126,7 @@ impl TimBrowserAuth {
         if headless {
             cmd.arg("--headless=new");
         }
-        cmd.arg(TimDefaults::MYTIM_TRAFFIC_URL)
+        cmd.arg(&self.site.start_url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -117,12 +145,11 @@ impl TimBrowserAuth {
     ) -> Result<u16, DashboardError> {
         let port_file = self.profile_dir.join("DevToolsActivePort");
         while Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Err(DashboardError::Auth("Accesso annullato.".to_string()));
-            }
             if let Ok(Some(_)) = child.try_wait() {
                 return Err(DashboardError::Auth(
-                    "Finestra di accesso MyTIM chiusa prima del completamento.".to_string(),
+                    "Chromium si è chiuso subito: il profilo di accesso potrebbe essere già \
+                     aperto in un'altra finestra."
+                        .to_string(),
                 ));
             }
             if let Ok(content) = std::fs::read_to_string(&port_file)
@@ -134,7 +161,7 @@ impl TimBrowserAuth {
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    return Err(DashboardError::Auth("Accesso annullato.".to_string()));
+                    return Err(DashboardError::Cancelled);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(120)) => {}
             }
@@ -144,41 +171,29 @@ impl TimBrowserAuth {
         ))
     }
 
+    /// `Ok(None)` means the saved profile cannot log in without the user.
     pub async fn try_silent_refresh(
         &self,
         timeout_seconds: u64,
+        rejected_token: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Option<SavedSession> {
-        if !self.profile_dir.is_dir() {
-            return None;
-        }
-        let has_files = std::fs::read_dir(&self.profile_dir)
-            .ok()
-            .and_then(|mut it| it.next())
-            .is_some();
+    ) -> Result<Option<SavedSession>, DashboardError> {
+        let has_files =
+            std::fs::read_dir(&self.profile_dir).is_ok_and(|mut entries| entries.next().is_some());
         if !has_files {
-            return None;
+            return Ok(None);
         }
 
         info!("Tentativo rinnovo silenzioso sessione MyTIM via profilo salvato");
-        let mut child = match self.spawn_chromium(true) {
-            Ok(c) => c,
+        match self
+            .login(true, timeout_seconds, rejected_token, cancel)
+            .await
+        {
+            Ok(session) => Ok(Some(session)),
+            Err(DashboardError::Cancelled) => Err(DashboardError::Cancelled),
             Err(e) => {
-                warn!("Rinnovo silenzioso non riuscito: {e}");
-                return None;
-            }
-        };
-
-        let result = self
-            .poll_for_token(&mut child, timeout_seconds, true, cancel)
-            .await;
-        terminate_child(&mut child).await;
-
-        match result {
-            Ok(session) => Some(session),
-            Err(e) => {
-                debug!("Rinnovo silenzioso terminato senza token: {e}");
-                None
+                info!("Rinnovo silenzioso non riuscito: {e}");
+                Ok(None)
             }
         }
     }
@@ -186,38 +201,60 @@ impl TimBrowserAuth {
     pub async fn interactive_login(
         &self,
         timeout_seconds: u64,
+        rejected_token: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<SavedSession, DashboardError> {
         info!("Avvio login interattivo MyTIM nel browser");
-        let mut child = self.spawn_chromium(false)?;
-        let result = self
-            .poll_for_token(&mut child, timeout_seconds, false, cancel)
-            .await;
-        terminate_child(&mut child).await;
+        self.login(false, timeout_seconds, rejected_token, cancel)
+            .await
+    }
+
+    async fn login(
+        &self,
+        headless: bool,
+        timeout_seconds: u64,
+        rejected_token: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<SavedSession, DashboardError> {
+        if cancel.is_cancelled() {
+            return Err(DashboardError::Cancelled);
+        }
+        let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
+        let mut child = self.spawn_chromium(headless)?;
+        let port = self.wait_for_cdp_port(&mut child, deadline, cancel).await;
+        let result = match &port {
+            Ok(port) => {
+                self.poll_for_token(
+                    &mut child,
+                    *port,
+                    deadline,
+                    headless,
+                    rejected_token,
+                    cancel,
+                )
+                .await
+            }
+            Err(e) => Err(e.clone()),
+        };
+        close_browser(&mut child, port.ok()).await;
         result
     }
 
     async fn poll_for_token(
         &self,
         child: &mut Child,
-        timeout_seconds: u64,
+        port: u16,
+        deadline: Instant,
         silent: bool,
+        rejected_token: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<SavedSession, DashboardError> {
-        let deadline = Instant::now() + Duration::from_secs(timeout_seconds);
-        let port = self.wait_for_cdp_port(child, deadline, cancel).await?;
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|e| DashboardError::Auth(e.to_string()))?;
+        let http = devtools_http().map_err(|e| DashboardError::Auth(e.to_string()))?;
 
         let list_url = format!("http://127.0.0.1:{port}/json/list");
         let mut saw_page = false;
 
         while Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Err(DashboardError::Auth("Accesso annullato.".to_string()));
-            }
             if let Ok(Some(_)) = child.try_wait() {
                 return Err(DashboardError::Auth(
                     "Finestra di accesso MyTIM chiusa prima del completamento.".to_string(),
@@ -244,20 +281,16 @@ impl TimBrowserAuth {
                         return Err(DashboardError::Auth("Sessione SSO scaduta".to_string()));
                     }
 
-                    if page.url.contains("mytim.tim.it")
+                    if page.url.contains(&self.site.host)
                         && !page.url.contains("authorize/login")
                         && !page.url.contains("login-token")
                         && !page.ws_url.is_empty()
-                        && let Some(token) = fetch_auth_token_cdp(&page.ws_url).await
+                        && let Some(token) = self.fetch_auth_token(&page.ws_url).await
+                        && Some(token.as_str()) != rejected_token
                     {
-                        if !silent {
-                            // Wait briefly so SSO cookies finish flushing to disk
-                            tokio::time::sleep(Duration::from_millis(800)).await;
-                        }
-                        let final_token = fetch_auth_token_cdp(&page.ws_url).await.unwrap_or(token);
                         let prev = load_saved_session(&self.session_path);
                         let session = SavedSession {
-                            auth_token: final_token,
+                            auth_token: token,
                             msisdn: prev.msisdn,
                             updated_at: Zoned::now().strftime("%Y-%m-%dT%H:%M:%S").to_string(),
                         };
@@ -271,7 +304,7 @@ impl TimBrowserAuth {
             let step_ms = if silent { 400 } else { 450 };
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    return Err(DashboardError::Auth("Accesso annullato.".to_string()));
+                    return Err(DashboardError::Cancelled);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(step_ms)) => {}
             }
@@ -282,64 +315,97 @@ impl TimBrowserAuth {
         ))
     }
 
-    pub fn profile_dir(&self) -> &Path {
-        &self.profile_dir
+    async fn fetch_auth_token(&self, page_ws_url: &str) -> Option<String> {
+        let result = cdp_call(
+            page_ws_url,
+            "Network.getCookies",
+            json!({ "urls": self.site.cookie_urls }),
+        )
+        .await?;
+        let token = result
+            .get("cookies")?
+            .as_array()?
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some("authToken"))?
+            .get("value")?
+            .as_str()?
+            .trim();
+        (!token.is_empty()).then(|| token.to_string())
     }
 }
 
-async fn fetch_auth_token_cdp(ws_url: &str) -> Option<String> {
-    let (mut ws, _) = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio_tungstenite::connect_async(ws_url),
-    )
-    .await
-    .ok()?
-    .ok()?;
+fn devtools_http() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+}
 
-    let req = json!({
-        "id": 1,
-        "method": "Network.getCookies",
-        "params": {
-            "urls": ["https://mytim.tim.it", "https://api.tim.it"]
-        }
-    });
-    ws.send(Message::Text(req.to_string().into())).await.ok()?;
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+/// Sends one command over a DevTools WebSocket and returns its `result`.
+async fn cdp_call(ws_url: &str, method: &str, params: Value) -> Option<Value> {
+    let exchange = async {
+        let (mut ws, _) = tokio_tungstenite::connect_async(ws_url).await.ok()?;
+        let request = json!({ "id": 1, "method": method, "params": params });
+        ws.send(Message::Text(request.to_string().into()))
             .await
-            .ok()??
             .ok()?;
-        let Message::Text(txt) = msg else { continue };
-        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-            continue;
-        };
-        if val.get("id").and_then(Value::as_u64) != Some(1) {
-            continue;
-        }
-        let cookies = val
-            .get("result")
-            .and_then(|r| r.get("cookies"))
-            .and_then(Value::as_array)?;
-        for cookie in cookies {
-            if cookie.get("name").and_then(Value::as_str) == Some("authToken")
-                && let Some(v) = cookie.get("value").and_then(Value::as_str)
-            {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    let _ = ws.close(None).await;
-                    return Some(trimmed.to_string());
-                }
+        loop {
+            let Message::Text(text) = ws.next().await?.ok()? else {
+                continue;
+            };
+            let mut reply: Value = serde_json::from_str(&text).ok()?;
+            if reply.get("id").and_then(Value::as_u64) == Some(1) {
+                return reply.get_mut("result").map(Value::take);
             }
         }
-        let _ = ws.close(None).await;
-        return None;
-    }
-    None
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .ok()?
 }
 
-async fn terminate_child(child: &mut Child) {
+/// Asks Chromium to quit so it flushes cookies to disk, escalating only if it does not.
+/// Killing it outright loses the SSO cookies about one time in three.
+async fn close_browser(child: &mut Child, port: Option<u16>) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    if let Some(port) = port
+        && let Some(ws_url) = browser_ws_url(port).await
+    {
+        let _ = cdp_call(&ws_url, "Browser.close", json!({})).await;
+        if exited_within(child, 5).await {
+            return;
+        }
+    }
+    if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32)) {
+        let _ = kill_process(pid, Signal::TERM);
+        if exited_within(child, 3).await {
+            return;
+        }
+    }
+    warn!("Chromium non si è chiuso: lo termino");
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    exited_within(child, 3).await;
+}
+
+async fn browser_ws_url(port: u16) -> Option<String> {
+    let url = format!("http://127.0.0.1:{port}/json/version");
+    let info: Value = devtools_http()
+        .ok()?
+        .get(url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    Some(info.get("webSocketDebuggerUrl")?.as_str()?.to_string())
+}
+
+async fn exited_within(child: &mut Child, seconds: u64) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(seconds), child.wait()).await,
+        Ok(Ok(_))
+    )
 }

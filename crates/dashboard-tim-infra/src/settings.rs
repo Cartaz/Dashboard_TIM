@@ -1,4 +1,4 @@
-//! Atomic persistence for `settings.json`, 100% compatible with Python `config/settings.py`.
+//! Atomic persistence for `settings.json`.
 
 use std::fs;
 use std::path::Path;

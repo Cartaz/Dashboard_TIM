@@ -1,25 +1,21 @@
-//! Dashboard TIM — Native Rust Dark Neumorphism desktop application.
-//! Uses `iced` (`tiny-skia`) with bounded thread pools (2 Tokio + 2 Rayon workers)
-//! and glibc allocator (`MALLOC_ARENA_MAX=2`) for ultra-low PSS on CachyOS / KDE Wayland.
+//! Dashboard TIM: native dark-neumorphism desktop app (`iced` + `tiny-skia`).
 
 mod app;
+mod logging;
+mod startup_error;
 mod surfaces;
 mod theme_ext;
 mod widgets;
 
-use std::path::PathBuf;
-use std::time::Instant;
-
 use app::{APP_ICON_SVG, DashboardTimApp};
 use dashboard_tim_core::constants::{AppMeta, UIConstraints};
-use dashboard_tim_core::date_ranges::billing_cycle_for_date;
-use dashboard_tim_core::tim_payload::parse_data_movements_payload;
-use dashboard_tim_core::volume_parser::parse_volume_to_bytes;
+use dashboard_tim_core::models::DashboardError;
+use dashboard_tim_infra::paths::{AppPaths, FileLock};
+use dashboard_tim_infra::settings::load_settings;
 use dashboard_tim_infra::storage::UsageStorage;
 use iced::window;
-use jiff::civil::Date;
-use serde_json::{Map, Value, json};
 use suite_ui::theme::{ThemeTokens, app_theme};
+use tracing::error;
 
 fn load_window_icon() -> Option<window::Icon> {
     let opt = resvg::usvg::Options::default();
@@ -43,136 +39,67 @@ fn load_window_icon() -> Option<window::Icon> {
     window::icon::from_rgba(rgba, size, size).ok()
 }
 
-fn run_core_benchmark(db_path: Option<PathBuf>) {
-    let resolved_db =
-        db_path.unwrap_or_else(|| dashboard_tim_infra::paths::AppPaths::from_env().database_file());
-    let storage = UsageStorage::open(&resolved_db).expect("open benchmark sqlite db");
-
-    // Load raw rows for payload parsing benchmark (apples-to-apples with Python M0)
-    let raw_maps: Vec<Map<String, Value>> = storage
-        .load_raw_movements_for_bench()
-        .expect("read raw movements")
-        .into_iter()
-        .map(|(dt, vol, desc, amt)| {
-            let mut m = Map::new();
-            m.insert("dateTime".to_string(), json!(dt));
-            m.insert("volume".to_string(), json!(vol));
-            m.insert("desc".to_string(), json!(desc));
-            m.insert("amount".to_string(), json!(amt));
-            m
-        })
-        .collect();
-    let map_refs: Vec<&Map<String, Value>> = raw_maps.iter().collect();
-    println!("Loaded {} real movements", raw_maps.len());
-
-    // Bench 1: parse_volume_to_bytes x 10_000
-    let samples: Vec<String> = raw_maps
-        .iter()
-        .take(1000)
-        .filter_map(|m| m.get("volume").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    let t0 = Instant::now();
-    let mut vol_acc = 0u64;
-    for _ in 0..10 {
-        for s in &samples {
-            vol_acc = vol_acc.wrapping_add(parse_volume_to_bytes(s));
-        }
-    }
-    let vol_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    println!("parse_volume_to_bytes (10k calls): {vol_ms:.3} ms (acc={vol_acc})");
-
-    // Bench 2: parse_data_movements_payload (20 iters)
-    let t0 = Instant::now();
-    let mut parsed_len = 0usize;
-    for _ in 0..20 {
-        parsed_len = parse_data_movements_payload("3330000000", &map_refs, "PROF16").len();
-    }
-    let parse_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 20.0;
-    println!(
-        "parse_data_movements_payload ({} rows, avg): {parse_ms:.3} ms (parsed={parsed_len})",
-        raw_maps.len()
-    );
-
-    // Bench 3: build_period_summary (200 iters)
-    let ref_date = Date::new(2026, 11, 28).unwrap();
-    let (start_d, end_d) = billing_cycle_for_date(ref_date, 15, 0);
-    let msisdn = storage
-        .list_sim_lines()
-        .ok()
-        .and_then(|v| v.into_iter().next().map(|l| l.msisdn))
-        .unwrap_or_else(|| "3330000000".to_string());
-    let t0 = Instant::now();
-    let mut last_used = 0.0;
-    let mut last_blocks = 0u64;
-    for _ in 0..200 {
-        let s = storage
-            .build_period_summary(&msisdn, start_d, end_d, 600.0, ref_date)
-            .expect("summary");
-        last_used = s.used_gb();
-        last_blocks = s.total_blocks;
-    }
-    let summary_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 200.0;
-    println!(
-        "build_period_summary (cycle {start_d}..{end_d}, avg): {summary_ms:.3} ms | used={last_used:.2} GB, blocks={last_blocks}"
-    );
-
-    // Bench 4: export_period_csv (100 iters)
-    let out_csv = std::env::temp_dir().join("dashboard-tim-rust-bench.csv");
-    let t0 = Instant::now();
-    for _ in 0..100 {
-        let _ = storage
-            .export_period_csv(&msisdn, start_d, end_d, &out_csv)
-            .expect("csv");
-    }
-    let csv_ms = (t0.elapsed().as_secs_f64() * 1000.0) / 100.0;
-    let _ = std::fs::remove_file(&out_csv);
-    println!("export_period_csv (avg): {csv_ms:.3} ms");
-}
-
-fn main() -> iced::Result {
-    // Bound worker thread pools BEFORE iced/tokio/rayon initialize (prevents 36+ idle threads on 18-core CPUs).
-    // SAFETY: called at the very start of main() before any secondary threads exist.
-    unsafe {
-        if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
-            std::env::set_var("TOKIO_WORKER_THREADS", "2");
-        }
-        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-            std::env::set_var("RAYON_NUM_THREADS", "2");
-        }
-        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-            std::env::set_var("MALLOC_ARENA_MAX", "2");
-        }
-    }
-
-    let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--bench-core") {
-        let db = args.get(pos + 1).map(PathBuf::from);
-        run_core_benchmark(db);
-        return Ok(());
-    }
-
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("DASHBOARD_TIM_LOG_LEVEL")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .try_init();
-
-    let init_size = DashboardTimApp::initial_window_size();
-    let window_settings = window::Settings {
-        size: init_size,
-        min_size: Some(iced::Size::new(
-            UIConstraints::WINDOW_MIN_WIDTH as f32,
-            UIConstraints::WINDOW_MIN_HEIGHT as f32,
-        )),
+fn window_settings(size: iced::Size, min_size: Option<iced::Size>) -> window::Settings {
+    window::Settings {
+        size,
+        min_size,
         icon: load_window_icon(),
-        exit_on_close_request: false,
         platform_specific: window::settings::PlatformSpecific {
             application_id: AppMeta::NAME.to_string(),
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+fn iced_settings() -> iced::Settings {
+    iced::Settings {
+        default_text_size: iced::Pixels(13.0),
+        default_font: iced::Font::with_name(ThemeTokens::FONT_NAME),
+        ..Default::default()
+    }
+}
+
+fn prepare(paths: &AppPaths) -> Result<(FileLock, UsageStorage), DashboardError> {
+    paths.ensure_user_dirs()?;
+    logging::init(&paths.log_file())?;
+    let lock = paths.lock_instance()?;
+    let database = paths.database_file();
+    let storage = UsageStorage::open(&database).map_err(|e| {
+        DashboardError::Storage(format!(
+            "Impossibile aprire l'archivio {}: {e}",
+            database.display()
+        ))
+    })?;
+    Ok((lock, storage))
+}
+
+fn main() -> iced::Result {
+    // Bound worker pools before iced/tokio/rayon start (36+ idle threads on 18-core CPUs otherwise).
+    // SAFETY: called at the very start of main() before any secondary threads exist.
+    unsafe {
+        for pool in ["TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS"] {
+            if std::env::var_os(pool).is_none() {
+                std::env::set_var(pool, "2");
+            }
+        }
+    }
+
+    let paths = AppPaths::from_env();
+    let (lock, storage) = match prepare(&paths) {
+        Ok(ready) => ready,
+        Err(err) => {
+            error!("Avvio non riuscito: {err}");
+            return startup_error::run(err.to_string());
+        }
     };
+
+    let settings = load_settings(&paths.settings_file());
+    let size = iced::Size::new(settings.window_width as f32, settings.window_height as f32);
+    let min_size = iced::Size::new(
+        UIConstraints::WINDOW_MIN_WIDTH as f32,
+        UIConstraints::WINDOW_MIN_HEIGHT as f32,
+    );
 
     iced::application(
         |_state: &DashboardTimApp| AppMeta::DISPLAY_NAME.to_string(),
@@ -181,12 +108,13 @@ fn main() -> iced::Result {
     )
     .subscription(DashboardTimApp::subscription)
     .theme(|_| app_theme())
-    .default_font(iced::Font::with_name(ThemeTokens::FONT_NAME))
-    .settings(iced::Settings {
-        default_text_size: iced::Pixels(13.0),
-        default_font: iced::Font::with_name(ThemeTokens::FONT_NAME),
-        ..Default::default()
+    .settings(iced_settings())
+    .window(window::Settings {
+        exit_on_close_request: false,
+        ..window_settings(size, Some(min_size))
     })
-    .window(window_settings)
-    .run_with(DashboardTimApp::new)
+    .run_with(move || {
+        let app = DashboardTimApp::new(paths, storage, settings, lock);
+        (app, iced::Task::none())
+    })
 }

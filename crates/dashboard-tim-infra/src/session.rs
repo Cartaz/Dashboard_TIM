@@ -1,6 +1,7 @@
 //! Persistent local session token (`session.json`, mode `0600`) and browser profile cleanup.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use dashboard_tim_core::models::{DashboardError, SavedSession};
@@ -27,20 +28,18 @@ pub fn save_session(session: &SavedSession, path: &Path) -> Result<(), Dashboard
         .map_err(|e| DashboardError::Io(e.to_string()))
 }
 
-pub fn clear_saved_session(
-    session_path: &Path,
-    profile_dir: &Path,
-    wipe_browser_profile: bool,
-) -> Result<(), DashboardError> {
-    if let Err(err) = fs::remove_file(session_path)
-        && err.kind() != std::io::ErrorKind::NotFound
-    {
-        warn!("Impossibile rimuovere {}: {err}", session_path.display());
+/// Removes the saved token and the whole browser profile.
+pub fn clear_saved_session(session_path: &Path, profile_dir: &Path) -> Result<(), DashboardError> {
+    let io = |path: &Path, e: std::io::Error| {
+        DashboardError::Io(format!("Impossibile rimuovere {}: {e}", path.display()))
+    };
+    match fs::remove_file(session_path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(io(session_path, e)),
+        _ => {}
     }
-
-    if wipe_browser_profile && profile_dir.exists() {
-        let _ = fs::remove_dir_all(profile_dir);
-        ensure_dir_0700(profile_dir).map_err(|e| DashboardError::Io(e.to_string()))?;
+    match fs::remove_dir_all(profile_dir) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(io(profile_dir, e)),
+        _ => {}
     }
-    Ok(())
+    ensure_dir_0700(profile_dir).map_err(|e| DashboardError::Io(e.to_string()))
 }

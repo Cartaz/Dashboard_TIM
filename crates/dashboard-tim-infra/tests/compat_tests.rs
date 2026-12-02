@@ -1,16 +1,15 @@
-//! Integration & backward-compatibility tests for SQLite storage, settings/session JSON,
-//! MyTIM HTTP client (against local mock server), and real Python data compatibility.
+//! SQLite storage, settings/session JSON, files written by version 1 (Python), and the MyTIM
+//! HTTP client against a local mock server.
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+mod common;
+
 use std::time::Duration;
 
 use dashboard_tim_core::constants::TimDefaults;
-use dashboard_tim_core::date_ranges::billing_cycle_for_date;
 use dashboard_tim_core::models::{
     AppSettings, DashboardError, DataMovement, RenewalEvent, SavedSession, SimLine,
 };
+use dashboard_tim_infra::paths::AppPaths;
 use dashboard_tim_infra::session::{load_saved_session, save_session};
 use dashboard_tim_infra::settings::{load_settings, save_settings};
 use dashboard_tim_infra::storage::UsageStorage;
@@ -18,8 +17,6 @@ use dashboard_tim_infra::tim_api::TimApiClient;
 use jiff::civil::Date;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 fn d(y: i16, m: i8, day: i8) -> Date {
@@ -29,7 +26,7 @@ fn d(y: i16, m: i8, day: i8) -> Date {
 #[test]
 fn storage_deduplication_aggregation_csv_and_renewals() {
     let dir = TempDir::new().unwrap();
-    let storage = UsageStorage::open(dir.path().join("usage.db")).unwrap();
+    let storage = UsageStorage::open(&dir.path().join("usage.db")).unwrap();
 
     storage
         .upsert_sim_lines(&[SimLine::new("3330000000")])
@@ -74,7 +71,7 @@ fn storage_deduplication_aggregation_csv_and_renewals() {
     storage.upsert_movements(&batch).unwrap();
     // Overlapping re-insert (PROF16 + PROF17): no double counting
     storage.upsert_movements(&batch).unwrap();
-    assert_eq!(storage.count_movements(Some("3330000000")).unwrap(), 3);
+    assert_eq!(storage.count_movements("3330000000").unwrap(), 3);
 
     let summary = storage
         .build_period_summary(
@@ -83,6 +80,7 @@ fn storage_deduplication_aggregation_csv_and_renewals() {
             d(2026, 11, 17),
             600.0,
             d(2026, 11, 16),
+            None,
         )
         .unwrap();
     assert_eq!(summary.total_days, 3);
@@ -113,8 +111,8 @@ fn storage_deduplication_aggregation_csv_and_renewals() {
             amount: -11.98,
         }])
         .unwrap();
-    let latest = storage.latest_renewal("3330000000").unwrap().unwrap();
-    assert_eq!(latest.event_date, "2026-10-30");
+    let renewals = storage.renewals("3330000000").unwrap();
+    assert_eq!(renewals[0].event_date, "2026-10-30");
 }
 
 #[test]
@@ -166,72 +164,82 @@ fn settings_and_session_python_json_compat() {
     assert_eq!(sess_back, sess);
 }
 
+/// Schema and rows exactly as version 1 wrote them, including the line-less `last_sync_at`.
 #[test]
-fn real_python_database_backward_compat_on_isolated_copy() {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let real_db = PathBuf::from(&home).join(".local/share/dashboard-tim/usage.db");
-    if !real_db.is_file() {
-        return;
-    }
-
+fn version_1_database_opens_with_its_data() {
     let dir = TempDir::new().unwrap();
-    let isolated_db = dir.path().join("usage.db");
-    std::fs::copy(&real_db, &isolated_db).unwrap();
+    let path = dir.path().join("usage.db");
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE data_movements (
+            msisdn TEXT NOT NULL, event_datetime TEXT NOT NULL, event_date TEXT NOT NULL,
+            volume_raw TEXT NOT NULL, volume_bytes INTEGER NOT NULL, description TEXT NOT NULL,
+            amount REAL NOT NULL DEFAULT 0.0, occurrence_index INTEGER NOT NULL DEFAULT 0,
+            source_profile TEXT NOT NULL DEFAULT 'PROF16',
+            PRIMARY KEY (msisdn, event_datetime, volume_raw, description, occurrence_index));
+         CREATE TABLE sync_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO data_movements VALUES
+            ('3330000000', '2026-11-28T16:08:36', '2026-11-28', '192.00 MB', 201326592,
+             'Traff. dati a vol.', 0.0, 0, 'PROF16');
+         INSERT INTO sync_metadata VALUES ('last_sync_at', '28/11/2026 17:34');",
+    )
+    .unwrap();
+    drop(old);
 
-    let storage = UsageStorage::open(&isolated_db).unwrap();
-    let lines = storage.list_sim_lines().unwrap();
-    assert!(!lines.is_empty());
-    let msisdn = &lines[0].msisdn;
-    let total = storage.count_movements(Some(msisdn)).unwrap();
-    assert!(total > 0);
-
-    let (start, end) = billing_cycle_for_date(d(2026, 11, 28), 15, 0);
-    let summary = storage
-        .build_period_summary(msisdn, start, end, 600.0, d(2026, 11, 28))
+    let storage = UsageStorage::open(&path).unwrap();
+    assert_eq!(storage.count_movements("3330000000").unwrap(), 1);
+    assert_eq!(storage.last_sync("3330000000").unwrap(), "28/11/2026 17:34");
+    storage
+        .set_last_sync("3330000000", "02/12/2026 09:00")
         .unwrap();
-    assert_eq!(summary.total_days, 30);
-    assert!(summary.total_blocks > 0);
-    assert!(summary.used_gb() > 0.0);
-    assert!(summary.peak_day.is_some());
+    assert_eq!(storage.last_sync("3330000000").unwrap(), "02/12/2026 09:00");
 }
 
-async fn spawn_mock_http(responses: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let requests_clone = Arc::clone(&requests);
+#[test]
+fn corrupt_database_is_an_error() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("usage.db");
+    std::fs::write(&path, vec![0x5a; 5000]).unwrap();
+    assert!(UsageStorage::open(&path).is_err());
+}
 
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
-            requests_clone.lock().unwrap().push(req_text);
+#[test]
+fn backup_keeps_the_data_that_clearing_removes() {
+    let dir = TempDir::new().unwrap();
+    let storage = UsageStorage::open(&dir.path().join("usage.db")).unwrap();
+    storage
+        .upsert_sim_lines(&[SimLine::new("3330000000")])
+        .unwrap();
+    let backup = dir.path().join("backup.db");
+    storage.backup_to(&backup).unwrap();
+    storage.clear_all_data().unwrap();
 
-            let next = queue.lock().unwrap().pop_front();
-            let Some((status, body)) = next else {
-                break;
-            };
-            let status_text = match status {
-                200 => "200 OK",
-                401 => "401 Unauthorized",
-                _ => "500 Internal Server Error",
-            };
-            let resp = format!(
-                "HTTP/1.1 {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(resp.as_bytes()).await;
-            if queue.lock().unwrap().is_empty() {
-                break;
-            }
-        }
-    });
+    assert!(storage.list_sim_lines().unwrap().is_empty());
+    let copy = UsageStorage::open(&backup).unwrap();
+    assert_eq!(copy.list_sim_lines().unwrap().len(), 1);
+}
 
-    (format!("http://{addr}"), requests)
+#[test]
+fn user_dirs_become_private_and_only_one_instance_runs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let paths = AppPaths::from_roots(
+        dir.path().join("config"),
+        data.clone(),
+        dir.path().join("state"),
+    );
+
+    paths.ensure_user_dirs().unwrap();
+    let mode = std::fs::metadata(&data).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    let lock = paths.lock_instance().unwrap();
+    assert!(paths.lock_instance().is_err());
+    drop(lock);
+    paths.lock_instance().unwrap();
 }
 
 #[tokio::test]
@@ -289,7 +297,7 @@ async fn tim_client_fetches_lines_paginated_dati_and_handles_401() {
         (401, json!({"error": "unauthorized"}).to_string()),
     ];
 
-    let (base_url, recorded) = spawn_mock_http(responses).await;
+    let (base_url, recorded) = common::spawn_mock_http(responses).await;
     let client =
         TimApiClient::with_base_url("test-token", &base_url, Duration::from_secs(5)).unwrap();
     let cancel = CancellationToken::new();
@@ -299,9 +307,10 @@ async fn tim_client_fetches_lines_paginated_dati_and_handles_401() {
     assert_eq!(lines[0].msisdn, "3330000000");
 
     let movements = client
-        .get_data_movements("3330000000", "PROF16", None, &cancel)
+        .get_data_movements("3330000000", "PROF16", &cancel)
         .await
-        .unwrap();
+        .unwrap()
+        .movements;
     assert_eq!(movements.len(), 2);
 
     let err = client.get_sim_lines(&cancel).await.unwrap_err();

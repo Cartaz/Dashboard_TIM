@@ -113,7 +113,7 @@ fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_ski
 }
 
 // ============================================================================
-// UsageGaugeWidget (260° open speedometer arc matching `UsageGauge.qml`)
+// UsageGaugeWidget (260° open speedometer arc)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,24 +358,19 @@ thread_local! {
     static CHART_CACHE: RefCell<Option<(ChartKey, adv_image::Handle)>> = const { RefCell::new(None) };
 }
 
+const Y_TICKS: usize = 4;
+
+/// Axis maximum: `Y_TICKS` whole-GB steps, so every label is exact.
 fn compute_max_scale(points: &[ChartPoint], daily_budget_gb: f64) -> f64 {
-    let mut max_val = if daily_budget_gb > 0.0 {
-        daily_budget_gb * 1.15
-    } else {
-        10.0
-    };
-    for pt in points {
-        if pt.gb > max_val {
-            max_val = pt.gb;
-        }
+    let highest = points
+        .iter()
+        .map(|pt| pt.gb)
+        .fold(daily_budget_gb * 1.15, f64::max);
+    let mut step = (highest / Y_TICKS as f64).ceil().max(1.0);
+    if step > 10.0 {
+        step = (step / 5.0).ceil() * 5.0;
     }
-    if max_val <= 10.0 {
-        (max_val / 2.0).ceil() * 2.0
-    } else if max_val <= 40.0 {
-        (max_val / 5.0).ceil() * 5.0
-    } else {
-        (max_val / 10.0).ceil() * 10.0
-    }
+    step * Y_TICKS as f64
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -415,9 +410,8 @@ fn rasterize_bar_chart(
     let max_y = compute_max_scale(points, daily_budget_gb);
 
     // 4 horizontal gridlines
-    let ticks = 4usize;
-    for t in 0..=ticks {
-        let frac = t as f32 / ticks as f32;
+    for t in 0..=Y_TICKS {
+        let frac = t as f32 / Y_TICKS as f32;
         let y = PAD_TOP + plot_h * (1.0 - frac);
         let line_color = if t == 0 {
             Color::from_rgba(1.0, 1.0, 1.0, 0.10)
@@ -726,9 +720,8 @@ impl<'a, Message> Widget<Message, iced::Theme, iced::Renderer>
         let axis_size = Pixels((10.0 * self.font_scale).round());
         let axis_color = Color::from_rgb(108.0 / 255.0, 108.0 / 255.0, 108.0 / 255.0);
 
-        let ticks = 4usize;
-        for t in 0..=ticks {
-            let frac = t as f32 / ticks as f32;
+        for t in 0..=Y_TICKS {
+            let frac = t as f32 / Y_TICKS as f32;
             let y = bounds.y + PAD_TOP + plot_h * (1.0 - frac);
             let val = max_y * (frac as f64);
             renderer.fill_text(

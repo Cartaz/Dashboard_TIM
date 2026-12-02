@@ -26,7 +26,7 @@ pub fn clamp_day(year: i16, month: i8, day: u8) -> Date {
     Date::new(year, month, clamped).expect("clamped date valid")
 }
 
-/// Shifts `(year, month)` by `delta_months` months (exact parity with Python `divmod`).
+/// Shifts `(year, month)` by `delta_months` months.
 pub fn shift_month(year: i16, month: i8, delta_months: i32) -> (i16, i8) {
     let total = (year as i32) * 12 + ((month as i32) - 1) + delta_months;
     let new_year = total.div_euclid(12) as i16;
@@ -70,7 +70,13 @@ pub fn calendar_month_range(reference: Date, month_offset: i32) -> (Date, Date) 
     (first, last)
 }
 
-/// Parses a user-typed date in `DD/MM/YYYY`, `YYYY-MM-DD`, or `DD.MM.YYYY`.
+/// Number of days in the inclusive range `[start, end]` (0 when inverted).
+pub fn days_inclusive(start: Date, end: Date) -> i32 {
+    let span = start.until(end).map(|s| s.get_days()).unwrap_or(0);
+    if end < start { 0 } else { span + 1 }
+}
+
+/// Parses a user-typed date (four-digit year, 2000–2100) in `DD/MM/YYYY`, `YYYY-MM-DD`, or `DD.MM.YYYY`.
 pub fn parse_user_date(text: &str) -> Option<Date> {
     let cleaned = text.trim();
     if cleaned.is_empty() {
@@ -89,12 +95,14 @@ pub fn parse_user_date(text: &str) -> Option<Date> {
             let a: i32 = parts[0].parse().ok()?;
             let b: i32 = parts[1].parse().ok()?;
             let c: i32 = parts[2].parse().ok()?;
-            let (year, month, day) = if parts[0].len() == 4 {
-                (a, b, c)
-            } else {
-                (c, b, a)
+            let (year, month, day) = match (parts[0].len(), parts[2].len()) {
+                (4, _) => (a, b, c),
+                (_, 4) => (c, b, a),
+                _ => return None,
             };
-            if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day)
+            if !(2000..=2100).contains(&year)
+                || !(1..=12).contains(&month)
+                || !(1..=31).contains(&day)
             {
                 return None;
             }
@@ -236,6 +244,9 @@ mod tests {
         assert_eq!(parse_user_date("14.12.2026"), Some(d(2026, 12, 14)));
         assert_eq!(parse_user_date("31/02/2026"), None);
         assert_eq!(parse_user_date("non-una-data"), None);
+        assert_eq!(parse_user_date("1/1/26"), None);
+        assert_eq!(parse_user_date("01/01/0001"), None);
+        assert_eq!(parse_user_date("31/12/9999"), None);
         assert_eq!(parse_user_date(""), None);
     }
 

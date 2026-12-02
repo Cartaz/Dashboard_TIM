@@ -5,8 +5,7 @@ pub struct AppMeta;
 impl AppMeta {
     pub const NAME: &'static str = "dashboard-tim";
     pub const DISPLAY_NAME: &'static str = "Dashboard TIM";
-    pub const VERSION: &'static str = "2.0.0";
-    pub const LICENSE: &'static str = "GPL-3.0-or-later";
+    pub const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 }
 
 pub struct TimDefaults;
@@ -30,6 +29,8 @@ impl TimDefaults {
     pub const MIN_MONTHLY_LIMIT_GB: f64 = 1.0;
     pub const MAX_MONTHLY_LIMIT_GB: f64 = 10_000.0;
     pub const DEFAULT_RENEWAL_DAY: u8 = 1;
+    /// Longest custom range the dashboard renders (one leap year).
+    pub const MAX_RANGE_DAYS: i32 = 366;
 
     pub const BYTES_PER_KB: u64 = 1024;
     pub const BYTES_PER_MB: u64 = 1024 * 1024;
