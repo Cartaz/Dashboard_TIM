@@ -1,0 +1,485 @@
+package it.cartaz.dashboardtim.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import it.cartaz.dashboardtim.core.DailyUsage
+import it.cartaz.dashboardtim.core.DashboardError
+import it.cartaz.dashboardtim.core.DataMovement
+import it.cartaz.dashboardtim.core.DateRanges
+import it.cartaz.dashboardtim.core.PeriodSummary
+import it.cartaz.dashboardtim.core.RenewalEvent
+import it.cartaz.dashboardtim.core.SimLine
+import it.cartaz.dashboardtim.core.SummaryBuilder
+import java.io.File
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+/**
+ * Local SQLite archive with exact schema parity to the Linux desktop `usage.db`,
+ * enabling seamless backup/import between desktop and Android.
+ */
+class UsageStorage(context: Context) : StorageRepository {
+
+    private val appContext = context.applicationContext
+    private val dbLock = Any()
+    private var helper: DbHelper = DbHelper(appContext)
+
+    private class DbHelper(context: Context) :
+        SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+        override fun onConfigure(db: SQLiteDatabase) {
+            super.onConfigure(db)
+            db.enableWriteAheadLogging()
+            // Crash-safe WAL mode with NORMAL sync (matches desktop storage.rs) + compact 2 MB cache.
+            db.rawQuery("PRAGMA synchronous=NORMAL", null).use { it.moveToFirst() }
+            db.rawQuery("PRAGMA temp_store=MEMORY", null).use { it.moveToFirst() }
+            db.rawQuery("PRAGMA cache_size=-2000", null).use { it.moveToFirst() }
+        }
+
+        override fun onCreate(db: SQLiteDatabase) {
+            createSchema(db)
+        }
+
+        override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            createSchema(db)
+        }
+    }
+
+    private fun writableDb(): SQLiteDatabase = helper.writableDatabase
+    private fun readableDb(): SQLiteDatabase = helper.readableDatabase
+
+    private inline fun <T> withDb(block: () -> T): T = synchronized(dbLock) {
+        try {
+            block()
+        } catch (e: DashboardError) {
+            throw e
+        } catch (e: Exception) {
+            throw DashboardError.Storage(e.message ?: "Errore database SQLite.")
+        }
+    }
+
+    override fun upsertSimLines(lines: List<SimLine>) = withDb {
+        val valid = lines.filter { it.msisdn.isNotEmpty() }
+        if (valid.isEmpty()) return@withDb
+        val nowIso = LocalDateTime.now().format(ISO_DT_FMT)
+        val db = writableDb()
+        db.beginTransaction()
+        try {
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO sim_lines (msisdn, status, line_type, active, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(msisdn) DO UPDATE SET
+                    status = excluded.status,
+                    line_type = excluded.line_type,
+                    active = excluded.active,
+                    updated_at = excluded.updated_at
+                """.trimIndent(),
+            )
+            for (line in valid) {
+                stmt.clearBindings()
+                stmt.bindString(1, line.msisdn)
+                stmt.bindString(2, line.status)
+                stmt.bindString(3, line.lineType)
+                stmt.bindLong(4, if (line.active) 1L else 0L)
+                stmt.bindString(5, nowIso)
+                stmt.execute()
+            }
+            stmt.close()
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun listSimLines(): List<SimLine> = withDb {
+        val db = readableDb()
+        val result = mutableListOf<SimLine>()
+        db.rawQuery(
+            "SELECT msisdn, status, line_type, active FROM sim_lines ORDER BY active DESC, msisdn ASC",
+            null,
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    SimLine(
+                        msisdn = cursor.getString(0),
+                        status = cursor.getString(1),
+                        lineType = cursor.getString(2),
+                        active = cursor.getLong(3) != 0L,
+                    ),
+                )
+            }
+        }
+        if (result.isEmpty()) {
+            db.rawQuery(
+                "SELECT DISTINCT msisdn FROM data_movements WHERE msisdn != '' ORDER BY msisdn ASC",
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    result.add(SimLine(msisdn = cursor.getString(0)))
+                }
+            }
+        }
+        result
+    }
+
+    override fun upsertMovements(movements: List<DataMovement>) = withDb {
+        if (movements.isEmpty()) return@withDb
+        val db = writableDb()
+        db.beginTransaction()
+        try {
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO data_movements (
+                    msisdn, event_datetime, event_date, volume_raw,
+                    volume_bytes, description, amount, occurrence_index, source_profile
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(msisdn, event_datetime, volume_raw, description, occurrence_index)
+                DO UPDATE SET
+                    volume_bytes = excluded.volume_bytes,
+                    amount = excluded.amount,
+                    source_profile = excluded.source_profile
+                WHERE volume_bytes != excluded.volume_bytes
+                   OR amount != excluded.amount
+                   OR source_profile != excluded.source_profile
+                """.trimIndent(),
+            )
+            for (m in movements) {
+                stmt.clearBindings()
+                stmt.bindString(1, m.msisdn)
+                stmt.bindString(2, m.eventDatetime)
+                stmt.bindString(3, m.eventDate)
+                stmt.bindString(4, m.volumeRaw)
+                stmt.bindLong(5, m.volumeBytes)
+                stmt.bindString(6, m.description)
+                stmt.bindDouble(7, m.amount)
+                stmt.bindLong(8, m.occurrenceIndex.toLong())
+                stmt.bindString(9, m.sourceProfile)
+                stmt.execute()
+            }
+            stmt.close()
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun upsertRenewals(renewals: List<RenewalEvent>) = withDb {
+        if (renewals.isEmpty()) return@withDb
+        val db = writableDb()
+        db.beginTransaction()
+        try {
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO renewals (msisdn, event_datetime, event_date, description, amount)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(msisdn, event_datetime, description)
+                DO UPDATE SET amount = excluded.amount
+                """.trimIndent(),
+            )
+            for (r in renewals) {
+                stmt.clearBindings()
+                stmt.bindString(1, r.msisdn)
+                stmt.bindString(2, r.eventDatetime)
+                stmt.bindString(3, r.eventDate)
+                stmt.bindString(4, r.description)
+                stmt.bindDouble(5, r.amount)
+                stmt.execute()
+            }
+            stmt.close()
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun renewals(msisdn: String): List<RenewalEvent> = withDb {
+        val db = readableDb()
+        val result = mutableListOf<RenewalEvent>()
+        db.rawQuery(
+            """
+            SELECT msisdn, event_datetime, event_date, description, amount
+            FROM renewals
+            WHERE msisdn = ?
+            ORDER BY event_datetime DESC
+            """.trimIndent(),
+            arrayOf(msisdn),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                result.add(
+                    RenewalEvent(
+                        msisdn = cursor.getString(0),
+                        eventDatetime = cursor.getString(1),
+                        eventDate = cursor.getString(2),
+                        description = cursor.getString(3),
+                        amount = cursor.getDouble(4),
+                    ),
+                )
+            }
+        }
+        result
+    }
+
+    override fun setLastSync(msisdn: String, value: String): Unit =
+        setMetadata("last_sync_at:$msisdn", value)
+
+    override fun setMetadata(key: String, value: String): Unit = withDb {
+        val db = writableDb()
+        val cv = ContentValues().apply {
+            put("key", key)
+            put("value", value)
+        }
+        db.insertWithOnConflict("sync_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        Unit
+    }
+
+    override fun getMetadata(key: String): String = withDb {
+        val db = readableDb()
+        db.rawQuery(
+            "SELECT value FROM sync_metadata WHERE key = ?",
+            arrayOf(key),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
+        }
+    }
+
+    override fun lastSync(msisdn: String): String = withDb {
+        val db = readableDb()
+        db.rawQuery(
+            """
+            SELECT value FROM sync_metadata
+            WHERE key = 'last_sync_at:' || ?
+               OR (key = 'last_sync_at' AND NOT EXISTS (
+                   SELECT 1 FROM sync_metadata WHERE key LIKE 'last_sync_at:%'))
+            """.trimIndent(),
+            arrayOf(msisdn),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
+        }
+    }
+
+    override fun countMovements(msisdn: String): Long = withDb {
+        val db = readableDb()
+        db.rawQuery(
+            "SELECT COUNT(*) FROM data_movements WHERE msisdn = ?",
+            arrayOf(msisdn),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getLong(0).coerceAtLeast(0L) else 0L
+        }
+    }
+
+    override fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = withDb {
+        val db = readableDb()
+        db.rawQuery(
+            "SELECT MIN(event_date), MAX(event_date) FROM data_movements WHERE msisdn = ?",
+            arrayOf(msisdn),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                val minS = if (cursor.isNull(0)) null else cursor.getString(0)
+                val maxS = if (cursor.isNull(1)) null else cursor.getString(1)
+                (minS?.let(DateRanges::parseIsoDate)) to (maxS?.let(DateRanges::parseIsoDate))
+            } else {
+                null to null
+            }
+        }
+    }
+
+    override fun queryDailyUsageMap(
+        msisdn: String,
+        startDate: LocalDate,
+        endDate: LocalDate,
+    ): Map<LocalDate, DailyUsage> = withDb {
+        if (endDate.isBefore(startDate) || msisdn.isEmpty()) return@withDb emptyMap()
+        val startIso = DateRanges.formatDateIso(startDate)
+        val endIso = DateRanges.formatDateIso(endDate)
+        val db = readableDb()
+        val byDate = LinkedHashMap<LocalDate, DailyUsage>()
+        db.rawQuery(
+            """
+            SELECT
+                event_date,
+                SUM(volume_bytes) AS total_bytes,
+                COUNT(*) AS block_count,
+                MIN(substr(event_datetime, 12, 5)) AS first_time,
+                MAX(substr(event_datetime, 12, 5)) AS last_time
+            FROM data_movements
+            WHERE msisdn = ?
+              AND event_date >= ?
+              AND event_date <= ?
+            GROUP BY event_date
+            ORDER BY event_date ASC
+            """.trimIndent(),
+            arrayOf(msisdn, startIso, endIso),
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val dateStr = cursor.getString(0) ?: continue
+                val day = DateRanges.parseIsoDate(dateStr) ?: continue
+                val totalBytes = if (cursor.isNull(1)) 0L else cursor.getLong(1).coerceAtLeast(0L)
+                val blockCount = if (cursor.isNull(2)) 0L else cursor.getLong(2).coerceAtLeast(0L)
+                val firstTime = if (cursor.isNull(3)) "" else cursor.getString(3)
+                val lastTime = if (cursor.isNull(4)) "" else cursor.getString(4)
+                byDate[day] = DailyUsage(
+                    day = day,
+                    totalBytes = totalBytes,
+                    blockCount = blockCount,
+                    firstEventTime = firstTime,
+                    lastEventTime = lastTime,
+                )
+            }
+        }
+        byDate
+    }
+
+    override fun buildPeriodSummary(
+        msisdn: String,
+        startDate: LocalDate,
+        endDate: LocalDate,
+        limitGb: Double,
+        today: LocalDate,
+        lastSync: LocalDate?,
+    ): PeriodSummary {
+        val byDate = queryDailyUsageMap(msisdn, startDate, endDate)
+        return SummaryBuilder.buildPeriodSummaryFromMap(
+            startDate = startDate,
+            endDate = endDate,
+            limitGb = limitGb,
+            byDate = byDate,
+            today = today,
+            lastSync = lastSync,
+        )
+    }
+
+    /** Writes a consistent standalone copy of the SQLite archive (compatible with Linux desktop `usage.db`). */
+    fun backupTo(destFile: File) = withDb {
+        if (destFile.exists()) destFile.delete()
+        val db = writableDb()
+        try {
+            db.execSQL("VACUUM INTO ?", arrayOf(destFile.absolutePath))
+        } catch (_: Exception) {
+            // Fallback for older SQLite (< 3.27)
+            db.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { it.moveToFirst() }
+            appContext.getDatabasePath(DB_NAME).copyTo(destFile, overwrite = true)
+        }
+    }
+
+    /**
+     * Imports a desktop or previously exported `usage.db` archive after verifying its schema.
+     */
+    fun importFrom(sourceFile: File) = withDb {
+        if (!sourceFile.isFile || sourceFile.length() == 0L) {
+            throw DashboardError.Storage("Il file selezionato è vuoto o non valido.")
+        }
+        // Validate SQLite integrity and required tables in read-only mode before replacing
+        val probe = SQLiteDatabase.openDatabase(
+            sourceFile.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY,
+        )
+        try {
+            val foundTables = mutableSetOf<String>()
+            probe.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type='table'",
+                null,
+            ).use { c ->
+                while (c.moveToNext()) foundTables.add(c.getString(0))
+            }
+            if (!foundTables.contains("data_movements")) {
+                throw DashboardError.Storage(
+                    "Il file non è un archivio Dashboard TIM valido (tabella data_movements assente).",
+                )
+            }
+        } finally {
+            probe.close()
+        }
+
+        helper.close()
+        val dbFile = appContext.getDatabasePath(DB_NAME)
+        dbFile.parentFile?.mkdirs()
+        File("${dbFile.absolutePath}-wal").delete()
+        File("${dbFile.absolutePath}-shm").delete()
+        sourceFile.copyTo(dbFile, overwrite = true)
+        helper = DbHelper(appContext)
+        // Ensure all 4 schema tables exist even if imported from an older version
+        createSchema(helper.writableDatabase)
+    }
+
+    override fun clearAllData() = withDb {
+        val db = writableDb()
+        db.beginTransaction()
+        try {
+            db.delete("data_movements", null, null)
+            db.delete("renewals", null, null)
+            db.delete("sim_lines", null, null)
+            db.delete("sync_metadata", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    companion object {
+        private const val DB_NAME = "usage.db"
+        private const val DB_VERSION = 1
+        private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
+
+        private fun createSchema(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS data_movements (
+                    msisdn TEXT NOT NULL,
+                    event_datetime TEXT NOT NULL,
+                    event_date TEXT NOT NULL,
+                    volume_raw TEXT NOT NULL,
+                    volume_bytes INTEGER NOT NULL,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL DEFAULT 0.0,
+                    occurrence_index INTEGER NOT NULL DEFAULT 0,
+                    source_profile TEXT NOT NULL DEFAULT 'PROF16',
+                    PRIMARY KEY (msisdn, event_datetime, volume_raw, description, occurrence_index)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_movements_msisdn_date
+                    ON data_movements (msisdn, event_date)
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS renewals (
+                    msisdn TEXT NOT NULL,
+                    event_datetime TEXT NOT NULL,
+                    event_date TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (msisdn, event_datetime, description)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS sim_lines (
+                    msisdn TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'ATTIVO',
+                    line_type TEXT NOT NULL DEFAULT 'PP',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS sync_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+        }
+    }
+}

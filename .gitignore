@@ -1,4 +1,20 @@
-target/
+# Gradle / Android build output
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+*.iml
+
+# Signing keys and local data
+*.jks
+*.keystore
 *.db
 *.db-wal
 *.db-shm

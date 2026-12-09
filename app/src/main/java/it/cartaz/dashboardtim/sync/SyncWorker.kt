@@ -1,0 +1,134 @@
+package it.cartaz.dashboardtim.sync
+
+import android.content.Context
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import it.cartaz.dashboardtim.DashboardTimApplication
+import it.cartaz.dashboardtim.core.DashboardError
+import it.cartaz.dashboardtim.data.SyncOutcome
+import it.cartaz.dashboardtim.data.SyncRequest
+import it.cartaz.dashboardtim.data.SyncService
+import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
+import java.util.concurrent.TimeUnit
+
+class SyncWorker(
+    appContext: Context,
+    workerParams: WorkerParameters,
+) : CoroutineWorker(appContext, workerParams) {
+
+    override suspend fun doWork(): Result {
+        val app = applicationContext as DashboardTimApplication
+        val storage = app.storage
+        val sessionStore = app.sessionStore
+        val settingsStore = app.settingsStore
+        val widgetStatus = app.widgetStatusStore
+
+        val settings = settingsStore.load()
+        val msisdn = settings.activeMsisdn.ifEmpty {
+            sessionStore.loadSession().msisdn.ifEmpty {
+                storage.listSimLines().firstOrNull()?.msisdn.orEmpty()
+            }
+        }
+
+        // If user has never logged in, don't spin up WebView in background
+        if (!sessionStore.loadSession().hasToken() && msisdn.isEmpty()) {
+            widgetStatus.markNeedsLogin()
+            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            return Result.success()
+        }
+
+        widgetStatus.isSyncing = true
+        MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+
+        return try {
+            val request = SyncRequest(
+                msisdn = msisdn,
+                fullHistory = settings.syncHistoryMonths,
+                forceLogin = false,
+            )
+            when (val outcome = SyncService.runAutoSync(applicationContext, storage, sessionStore, request)) {
+                is SyncOutcome.Success -> {
+                    val updated = SyncService.applySyncToSettings(settings, msisdn, outcome.result)
+                    if (updated != settings) {
+                        runCatching { settingsStore.save(updated) }
+                    }
+                    widgetStatus.markSyncSuccess()
+                    MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+                    Result.success()
+                }
+
+                is SyncOutcome.NeedsInteractiveLogin -> {
+                    widgetStatus.markNeedsLogin()
+                    MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+                    Result.success()
+                }
+
+                is SyncOutcome.Failure -> {
+                    if (outcome.error is DashboardError.Auth) {
+                        widgetStatus.markNeedsLogin()
+                    } else {
+                        widgetStatus.markSyncError(outcome.error.message)
+                    }
+                    MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+                    Result.retry()
+                }
+            }
+        } catch (e: Exception) {
+            widgetStatus.markSyncError(e.message ?: "Errore sincronizzazione.")
+            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            Result.retry()
+        }
+    }
+}
+
+object SyncScheduler {
+    private const val PERIODIC_WORK_NAME = "dashboard_tim_periodic_sync"
+    private const val WIDGET_REFRESH_WORK_NAME = "dashboard_tim_widget_refresh"
+
+    fun schedulePeriodicSync(context: Context, intervalHours: Int) {
+        val wm = WorkManager.getInstance(context.applicationContext)
+        if (intervalHours <= 0) {
+            wm.cancelUniqueWork(PERIODIC_WORK_NAME)
+            return
+        }
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val request = PeriodicWorkRequestBuilder<SyncWorker>(
+            intervalHours.toLong(),
+            TimeUnit.HOURS,
+            30L,
+            TimeUnit.MINUTES,
+        )
+            .setConstraints(constraints)
+            .build()
+
+        wm.enqueueUniquePeriodicWork(
+            PERIODIC_WORK_NAME,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            request,
+        )
+    }
+
+    fun enqueueImmediateWidgetSync(context: Context) {
+        val wm = WorkManager.getInstance(context.applicationContext)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(constraints)
+            .build()
+        wm.enqueueUniqueWork(
+            WIDGET_REFRESH_WORK_NAME,
+            ExistingWorkPolicy.KEEP,
+            request,
+        )
+    }
+}

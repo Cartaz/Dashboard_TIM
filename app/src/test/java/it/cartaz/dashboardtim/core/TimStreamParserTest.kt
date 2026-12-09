@@ -1,0 +1,103 @@
+package it.cartaz.dashboardtim.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
+
+class TimStreamParserTest {
+
+    private fun stream(s: String) = ByteArrayInputStream(s.toByteArray(StandardCharsets.UTF_8))
+
+    @Test
+    fun streamParsesSimLinesAndEscapes() {
+        val json = """{"status":"OK","extra":{"nested":[1,2,{"a":"b"}]},"sim":[{"prefix":"333","msisdn":"0000000","stato":"ATTIVO","type":"PP","active":true},{"fullMsisdn":"3339999999","active":false}]}"""
+        val lines = TimStreamParser.parseSimLines(stream(json))
+        assertEquals(2, lines.size)
+        assertEquals("3330000000", lines[0].msisdn)
+        assertEquals(true, lines[0].active)
+        assertEquals("3339999999", lines[1].msisdn)
+        assertEquals(false, lines[1].active)
+    }
+
+    @Test
+    fun streamParsesAggrAndRejectsKo() {
+        val aggr = """{"status":"OK","finalCR":16.94,"movements":[{"reqCategory":"VOCE","numOfEvents":5},{"reqCategory":"DATI","numOfEvents":42,"totalUsage":"8.12 GB"}]}"""
+        val info = TimStreamParser.parseAggrDatiInfo(stream(aggr))!!
+        assertEquals(42, info.numOfEvents)
+        assertEquals("16.94", info.boundaryCr)
+        assertEquals("8.12 GB", info.totalUsage)
+
+        assertNull(TimStreamParser.parseAggrDatiInfo(stream("""{"status":"OK","movements":[]}""")))
+        assertThrows(DashboardError.Unavailable::class.java) {
+            TimStreamParser.parseAggrDatiInfo(stream("""{"status":"KO"}"""))
+        }
+    }
+
+    @Test
+    fun streamParsesDatiWithDuplicatesAndSkipsInvalidRows() {
+        val page = """{
+            "status":"OK",
+            "totalPages":2,
+            "lastEventId":"evt1",
+            "lastEventCdrKey":"cdr1",
+            "movements":[
+                {"reqCategory":"VOCE","movementsDetails":[{"dateTime":"2026-11-28T09:00:00","volume":"1 MB","desc":"Call"}]},
+                {"reqCategory":"DATI","movementsDetails":[
+                    {"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"Traff. \"dati\" \u00e0","amount":0},
+                    {"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"Traff. \"dati\" \u00e0","amount":0},
+                    {"dateTime":"2026-11-28T10:00:00","volume":"10.00 MB","desc":"Altro","amount":0},
+                    {"dateTime":"ieri","volume":"1 MB","desc":"bad"},
+                    {"dateTime":"2026-11-28T11:00:00","volume":"1.234,56 MB","desc":"bad"}
+                ]}
+            ]
+        }"""
+        val acc = MovementAccumulator()
+        val meta = TimStreamParser.parseDatiPageInto(stream(page), "3330000000", "PROF16", acc)
+        assertEquals(2, meta.totalPages)
+        assertEquals("evt1", meta.lastEventId)
+        assertEquals("cdr1", meta.lastEventCdrKey)
+        assertEquals(5, meta.rawDetailCount)
+        assertEquals(3, acc.movements.size)
+        assertEquals(2, acc.skipped)
+        assertEquals(0, acc.movements[0].occurrenceIndex)
+        assertEquals(1, acc.movements[1].occurrenceIndex)
+        assertEquals(0, acc.movements[2].occurrenceIndex)
+        assertEquals("Traff. \"dati\" à", acc.movements[0].description)
+    }
+
+    @Test
+    fun streamHandlesOutOfOrderDuplicateTimestamps() {
+        val page = """{
+            "status":"OK",
+            "totalPages":1,
+            "movements":[{
+                "reqCategory":"DATI",
+                "movementsDetails":[
+                    {"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"x","amount":0},
+                    {"dateTime":"2026-11-28T11:00:00","volume":"192.00 MB","desc":"x","amount":0},
+                    {"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"x","amount":0}
+                ]
+            }]
+        }"""
+        val acc = MovementAccumulator()
+        TimStreamParser.parseDatiPageInto(stream(page), "3330000000", "PROF16", acc)
+        assertEquals(3, acc.movements.size)
+        assertEquals(0, acc.movements[0].occurrenceIndex)
+        assertEquals(0, acc.movements[1].occurrenceIndex)
+        assertEquals(1, acc.movements[2].occurrenceIndex)
+    }
+
+    @Test
+    fun streamParsesRenewalsAndValidatesDates() {
+        val ren = """{"status":"OK","movements":[{"movementsDetails":[{"dateTime":"2026-11-15T00:00:08","desc":"Offerta","amount":-9.99}]}]}"""
+        val list = TimStreamParser.parseRenewals("3330000000", stream(ren))
+        assertEquals(1, list.size)
+        assertEquals("2026-11-15", list[0].eventDate)
+        assertEquals(-9.99, list[0].amount, 1e-6)
+        assertEquals(true, TimStreamParser.isValidIsoDateAscii("2024-02-29"))
+        assertEquals(false, TimStreamParser.isValidIsoDateAscii("2026-02-29"))
+    }
+}
