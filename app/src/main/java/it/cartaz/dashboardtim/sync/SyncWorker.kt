@@ -15,6 +15,7 @@ import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.data.SyncOutcome
 import it.cartaz.dashboardtim.data.SyncRequest
 import it.cartaz.dashboardtim.data.SyncService
+import it.cartaz.dashboardtim.data.TimOAuth
 import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
@@ -38,8 +39,9 @@ class SyncWorker(
             }
         }
 
-        // If user has never logged in, don't spin up WebView in background
-        if (!sessionStore.loadSession().hasToken() && msisdn.isEmpty()) {
+        // Never logged in, or disconnected: don't spin up the WebView SSO renewal in background.
+        val session = sessionStore.loadSession()
+        if (!session.hasToken() && !session.hasRefreshToken(TimOAuth.nowEpochSec())) {
             widgetStatus.markNeedsLogin()
             MonthlyUsageWidgetProvider.refreshAll(applicationContext)
             return Result.success()
@@ -56,8 +58,10 @@ class SyncWorker(
             )
             when (val outcome = SyncService.runAutoSync(applicationContext, storage, sessionStore, request)) {
                 is SyncOutcome.Success -> {
-                    val updated = SyncService.applySyncToSettings(settings, msisdn, outcome.result)
-                    if (updated != settings) {
+                    // Reload: the user may have changed settings while this sync was running.
+                    val latest = settingsStore.load()
+                    val updated = SyncService.applySyncToSettings(latest, msisdn, outcome.result)
+                    if (updated != latest) {
                         runCatching { settingsStore.save(updated) }
                     }
                     widgetStatus.markSyncSuccess()
@@ -131,9 +135,10 @@ object SyncScheduler {
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(constraints)
             .build()
+        // REPLACE: a tap must run now, not wait behind a failed request in retry backoff.
         wm.enqueueUniqueWork(
             WIDGET_REFRESH_WORK_NAME,
-            ExistingWorkPolicy.KEEP,
+            ExistingWorkPolicy.REPLACE,
             request,
         )
     }

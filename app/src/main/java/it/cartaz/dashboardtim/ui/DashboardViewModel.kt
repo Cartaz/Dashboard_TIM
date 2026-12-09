@@ -24,6 +24,7 @@ import it.cartaz.dashboardtim.data.SyncRequest
 import it.cartaz.dashboardtim.data.SyncService
 import it.cartaz.dashboardtim.data.TimApiClient
 import it.cartaz.dashboardtim.data.TimOAuth
+import it.cartaz.dashboardtim.data.UsageStorage
 import it.cartaz.dashboardtim.sync.SyncScheduler
 import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 import kotlinx.coroutines.CancellationException
@@ -40,8 +41,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 
 data class ToastBanner(
     val id: Long,
@@ -503,9 +502,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun cancelSync() {
-        syncJob?.cancel()
+        val job = syncJob
         syncJob = null
-        finishSyncCancelled()
+        if (job?.isActive == true) {
+            job.cancel() // its catch (CancellationException) runs finishSyncCancelled() once
+        } else if (_state.value.syncing) {
+            finishSyncCancelled()
+        }
     }
 
     private fun finishSyncSuccess(previousMsisdn: String, result: SyncResult) {
@@ -629,17 +632,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 // Months older than what MyTIM still serves cannot be downloaded again: keep a copy.
                 val backup = withContext(Dispatchers.IO) {
-                    val dir = File(app.filesDir, "backups").apply { mkdirs() }
-                    val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-                    val file = File(dir, "usage-$stamp.db")
-                    storage.backupTo(file)
-                    // Keep only the most recent copies.
-                    dir.listFiles { f -> f.name.startsWith("usage-") && f.name.endsWith(".db") }
-                        ?.sortedByDescending { it.name }
-                        ?.drop(MAX_ARCHIVE_BACKUPS)
-                        ?.forEach { it.delete() }
-                    storage.clearAllData()
-                    file
+                    storage.backupToDir(UsageStorage.BACKUP_PREFIX_CLEAR).also { storage.clearAllData() }
                 }
                 refreshFromStorage()
                 showToast(
@@ -662,6 +655,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun exportCsvTo(outputStream: OutputStream) {
         val cur = _state.value
         if (cur.msisdn.isEmpty() || !cur.hasData) {
+            runCatching { outputStream.close() }
             showToast("Nessun dato", "Sincronizza prima il tuo account MyTIM.", isError = true)
             return
         }
@@ -739,5 +733,3 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         _state.update { if (it.toast?.id == id) it.copy(toast = null) else it }
     }
 }
-
-private const val MAX_ARCHIVE_BACKUPS = 5

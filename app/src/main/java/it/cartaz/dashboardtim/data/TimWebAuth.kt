@@ -138,6 +138,7 @@ object TimWebAuth {
         val callback = AtomicReference<TimOAuth.Callback?>(null)
         val loginFormSinceMs = AtomicLong(0L)
         val networkError = AtomicBoolean(false)
+        val pageFinished = AtomicBoolean(false)
 
         try {
             withContext(Dispatchers.Main) {
@@ -166,6 +167,7 @@ object TimWebAuth {
                     }
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        pageFinished.set(false)
                         TimOAuth.parseCallback(url)?.let {
                             view?.stopLoading()
                             callback.compareAndSet(null, it)
@@ -183,6 +185,7 @@ object TimWebAuth {
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
+                        pageFinished.set(true)
                         if (isLoginRedirectUrl(url)) {
                             loginFormSinceMs.compareAndSet(0L, System.currentTimeMillis())
                         } else {
@@ -200,7 +203,13 @@ object TimWebAuth {
                     )
                 }
                 val now = System.currentTimeMillis()
-                if (now >= deadlineMs) return null
+                if (now >= deadlineMs) {
+                    // Still loading: the connection is too slow, not a login problem.
+                    if (!pageFinished.get()) {
+                        throw DashboardError.Api("MyTIM risponde troppo lentamente: riprova più tardi.")
+                    }
+                    return null
+                }
                 val since = loginFormSinceMs.get()
                 // The login form stayed on screen: SSO is gone and nobody can type the password.
                 if (since != 0L && now - since >= LOGIN_FORM_GRACE_MS) return null

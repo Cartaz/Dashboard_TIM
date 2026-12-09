@@ -96,7 +96,7 @@ class TimApiClient(
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (call.isCanceled() || cont.isCancelled) {
+                    if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
                         if (cont.isActive) cont.resumeWithException(DashboardError.Cancelled())
                         return
                     }
@@ -144,7 +144,7 @@ class TimApiClient(
                         } catch (e: DashboardError) {
                             if (cont.isActive) cont.resumeWithException(e)
                         } catch (e: IOException) {
-                            if (call.isCanceled() || cont.isCancelled) {
+                            if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
                                 if (cont.isActive) cont.resumeWithException(DashboardError.Cancelled())
                             } else if (cont.isActive) {
                                 cont.resumeWithException(
@@ -376,7 +376,7 @@ class TimApiClient(
                 cont.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
-                        if (call.isCanceled() || cont.isCancelled) {
+                        if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
                             if (cont.isActive) cont.resumeWithException(CancellationException())
                             return
                         }

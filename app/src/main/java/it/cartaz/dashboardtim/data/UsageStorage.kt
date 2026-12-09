@@ -392,19 +392,58 @@ class UsageStorage(context: Context) : StorageRepository {
                     "Il file non è un archivio Dashboard TIM valido (tabella data_movements assente).",
                 )
             }
+            val columns = mutableSetOf<String>()
+            probe.rawQuery("PRAGMA table_info(data_movements)", null).use { c ->
+                val nameIdx = c.getColumnIndexOrThrow("name")
+                while (c.moveToNext()) columns.add(c.getString(nameIdx))
+            }
+            val missing = MOVEMENT_COLUMNS - columns
+            if (missing.isNotEmpty()) {
+                throw DashboardError.Storage(
+                    "Archivio non compatibile: colonne mancanti (${missing.joinToString()}).",
+                )
+            }
         } finally {
             probe.close()
         }
 
+        // The current archive may hold months MyTIM no longer serves: keep a copy and roll back
+        // to it if the imported file cannot be opened.
+        val backup = backupToDir(BACKUP_PREFIX_IMPORT)
         helper.close()
         val dbFile = appContext.getDatabasePath(DB_NAME)
         dbFile.parentFile?.mkdirs()
         File("${dbFile.absolutePath}-wal").delete()
         File("${dbFile.absolutePath}-shm").delete()
         sourceFile.copyTo(dbFile, overwrite = true)
-        helper = DbHelper(appContext)
-        // Ensure all 4 schema tables exist even if imported from an older version
-        createSchema(helper.writableDatabase)
+        try {
+            helper = DbHelper(appContext)
+            // Ensure all 4 schema tables exist even if imported from an older version
+            createSchema(helper.writableDatabase)
+        } catch (e: Exception) {
+            runCatching { helper.close() }
+            File("${dbFile.absolutePath}-wal").delete()
+            File("${dbFile.absolutePath}-shm").delete()
+            backup.copyTo(dbFile, overwrite = true)
+            helper = DbHelper(appContext)
+            throw DashboardError.Storage("Import non riuscito, archivio precedente ripristinato: ${e.message}")
+        }
+    }
+
+    /**
+     * Writes a timestamped copy of the archive into `files/backups` and keeps only the most
+     * recent [MAX_BACKUPS] copies with the same [prefix].
+     */
+    fun backupToDir(prefix: String): File = withDb {
+        val dir = File(appContext.filesDir, "backups").apply { mkdirs() }
+        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+        val file = File(dir, "$prefix-$stamp.db")
+        backupTo(file)
+        dir.listFiles { f -> f.name.startsWith("$prefix-") && f.name.endsWith(".db") }
+            ?.sortedByDescending { it.name }
+            ?.drop(MAX_BACKUPS)
+            ?.forEach { it.delete() }
+        file
     }
 
     override fun clearAllData() = withDb {
@@ -423,6 +462,13 @@ class UsageStorage(context: Context) : StorageRepository {
 
     companion object {
         private const val DB_NAME = "usage.db"
+        private const val MAX_BACKUPS = 5
+        const val BACKUP_PREFIX_CLEAR = "usage-cleared"
+        const val BACKUP_PREFIX_IMPORT = "usage-before-import"
+        private val MOVEMENT_COLUMNS = setOf(
+            "msisdn", "event_datetime", "event_date", "volume_raw", "volume_bytes",
+            "description", "amount", "occurrence_index", "source_profile",
+        )
         private const val DB_VERSION = 1
         private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
 
