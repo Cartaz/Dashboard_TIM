@@ -14,9 +14,11 @@ import it.cartaz.dashboardtim.core.TimDefaults
 import it.cartaz.dashboardtim.core.TimPayloadParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.LocalDateTime
@@ -86,7 +88,9 @@ object SyncService {
             try {
                 // MyTIM rotates refresh tokens and rejects a used one: the widget worker and the
                 // app must never spend the same token twice.
-                saved = RENEW_LOCK.withLock {
+                // NonCancellable: once TIM has rotated the refresh token, the new one must be
+                // saved even if this sync is cancelled meanwhile (the old one is already dead).
+                saved = withContext(NonCancellable) { RENEW_LOCK.withLock {
                     val current = sessionStore.loadSession()
                     if (current.hasToken() && current.authToken != staleToken && !current.accessExpired(now)) {
                         current // renewed meanwhile by another sync
@@ -94,7 +98,7 @@ object SyncService {
                         TimOAuth.refresh(current.refreshToken).toSession(current)
                             .also { sessionStore.saveSession(it) }
                     }
-                }
+                } }
                 syncWith(saved.authToken)?.let { return it }
             } catch (_: DashboardError.Auth) {
                 saved = sessionStore.loadSession().copy(refreshToken = "", refreshExpiresAt = 0L)
@@ -168,11 +172,12 @@ object SyncService {
             val hasExisting = storage.countMovements(msisdn) > 0L
             val lastSyncVal = storage.lastSync(msisdn)
             val syncedThisMonth = lastSyncVal.length >= 10 && lastSyncVal.substring(3, 10) == thisMonth
-            val needHistory = request.forceFullHistory || !hasExisting || !syncedThisMonth
+            // Closed months only need downloading once per month, and only once they really
+            // committed (a skipped PROF17/PROF18 is retried on the next sync).
+            val historyDone = storage.getMetadata(historyKey(msisdn)) == thisMonth
+            val needHistory = request.forceFullHistory || !hasExisting || (request.fullHistory && !historyDone)
             val allowShortcut = hasExisting && syncedThisMonth && !request.forceFullHistory
-            return if (needHistory && request.fullHistory) {
-                Triple(TimDefaults.DEFAULT_PROFILES, listOf("PROF16", "PROF17"), false)
-            } else if (!hasExisting || !syncedThisMonth) {
+            return if (needHistory) {
                 Triple(TimDefaults.DEFAULT_PROFILES, listOf("PROF16", "PROF17"), false)
             } else {
                 Triple(TimDefaults.QUICK_PROFILES, listOf("PROF16"), allowShortcut)
@@ -305,6 +310,7 @@ object SyncService {
         var skipped = 0
         val warnings = mutableListOf<String>()
         var savedProf16Sig: String? = null
+        var historySkipped = false
 
         // Commit strictly oldest-first so an interrupted sync never leaves a hole behind the newest day.
         val orderedProfiles = profiles.reversed()
@@ -321,6 +327,7 @@ object SyncService {
             if (err != null) {
                 if (err is DashboardError.Unavailable && prof != "PROF16") {
                     // Young line has no older months; current profile must always answer.
+                    historySkipped = true
                     continue
                 }
                 onCancelOthers()
@@ -360,7 +367,11 @@ object SyncService {
         if (savedProf16Sig != null) {
             storage.setMetadata("prof16_sig:$msisdn", savedProf16Sig)
         }
-        storage.setLastSync(msisdn, LocalDateTime.now().format(LAST_SYNC_FMT))
+        val now = LocalDateTime.now()
+        if (!historySkipped && profiles.containsAll(listOf("PROF17", "PROF18"))) {
+            storage.setMetadata(historyKey(msisdn), now.format(MONTH_YEAR_FMT))
+        }
+        storage.setLastSync(msisdn, now.format(LAST_SYNC_FMT))
 
         return SyncResult(
             msisdn = msisdn,
@@ -371,6 +382,8 @@ object SyncService {
         )
     }
 
+    private fun historyKey(msisdn: String) = "history_month:$msisdn"
+
     private fun saveSessionNow(
         sessionStore: SessionRepository,
         authToken: String,
@@ -378,8 +391,11 @@ object SyncService {
         now: LocalDateTime,
     ) {
         // Keep refresh token and expiry times: only the token in use and the line change here.
+        val current = sessionStore.loadSession()
+        // Disconnected while this sync was running: don't bring the session back.
+        if (!current.hasToken() && current.refreshToken.isEmpty()) return
         sessionStore.saveSession(
-            sessionStore.loadSession().copy(
+            current.copy(
                 authToken = authToken,
                 msisdn = msisdn,
                 updatedAt = now.format(ISO_DT_FMT),

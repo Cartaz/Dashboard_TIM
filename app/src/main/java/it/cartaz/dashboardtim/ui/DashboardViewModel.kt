@@ -126,7 +126,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val diskSettings = withContext(Dispatchers.IO) { settingsStore.load() }
             if (diskSettings != _state.value.settings) applySettingsToState(diskSettings)
 
-            val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(_state.value) }
+            val inputs = _state.value
+            val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(inputs) }
             // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
             _state.update { cur ->
                 cur.copy(
@@ -140,7 +141,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     lastRenewalLabel = snapshot.lastRenewalLabel,
                     storageError = snapshot.storageError,
                     summary = snapshot.summary,
-                    rows = snapshot.rows,
+                    // Sort/filter may have changed while the snapshot was read: rebuild rows from them.
+                    rows = if (cur.sortMode == inputs.sortMode && cur.hideZeroDays == inputs.hideZeroDays) {
+                        snapshot.rows
+                    } else {
+                        SummaryBuilder.buildDailyRowItems(snapshot.summary, LocalDate.now(), cur.sortMode, cur.hideZeroDays)
+                    },
                     chartPoints = snapshot.chartPoints,
                     selectedDayIso = cur.selectedDayIso.takeIf { iso -> snapshot.rows.any { it.isoDate == iso } }.orEmpty(),
                 )
@@ -620,6 +626,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun disconnectAccount() {
+        // A running sync would otherwise write its token back after the session is cleared.
+        cancelSync()
         sessionStore.clearSession()
         widgetStatus.markNeedsLogin()
         _state.update { it.copy(hasSession = false) }
@@ -710,7 +718,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         tmp.delete()
                     }
                 }
-                widgetStatus.needsLogin = false
+                // Importing an archive does not log in: only clear the prompt if a session exists.
+                if (sessionStore.loadSession().hasToken()) widgetStatus.needsLogin = false
                 refreshFromStorage()
                 showToast(
                     "Archivio importato",

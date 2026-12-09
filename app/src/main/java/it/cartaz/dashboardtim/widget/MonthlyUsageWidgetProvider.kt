@@ -143,7 +143,14 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        private val REFRESH_LOCK = Any()
+
+        /** Serialized: each refresh loads the snapshot inside the lock, so the last one shown is the newest. */
         private fun refreshAllBlocking(appContext: Context, force: Boolean) {
+            synchronized(REFRESH_LOCK) { refreshAllLocked(appContext, force) }
+        }
+
+        private fun refreshAllLocked(appContext: Context, force: Boolean) {
             val manager = AppWidgetManager.getInstance(appContext)
             val ids = manager.getAppWidgetIds(
                 ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),

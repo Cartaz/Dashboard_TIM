@@ -24,6 +24,8 @@ class DashboardTimApplication : Application() {
         sessionStore = AndroidSessionStore(this)
         settingsStore = SettingsStore(this)
         widgetStatusStore = WidgetStatusStore(this)
+        // A new process cannot have a sync running yet: clear a flag left by a killed process.
+        widgetStatusStore.isSyncing = false
 
         val settings = settingsStore.load()
         SyncScheduler.schedulePeriodicSync(this, settings.autoSyncIntervalHours)

@@ -45,6 +45,7 @@ import it.cartaz.dashboardtim.core.TimDefaults
 import it.cartaz.dashboardtim.data.TimOAuth
 import it.cartaz.dashboardtim.data.TimWebAuth
 import it.cartaz.dashboardtim.ui.theme.TimPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -98,7 +99,13 @@ fun MyTimLoginScreen(
             is TimOAuth.Callback.Code -> {
                 exchanging = true
                 scope.launch {
-                    val tokens = runCatching { TimOAuth.exchangeCode(callback.code, pkce) }.getOrNull()
+                    val tokens = try {
+                        TimOAuth.exchangeCode(callback.code, pkce)
+                    } catch (e: CancellationException) {
+                        throw e // screen closed: don't start the fallback flow
+                    } catch (_: Exception) {
+                        null
+                    }
                     exchanging = false
                     if (tokens != null) {
                         CookieManager.getInstance().flush()

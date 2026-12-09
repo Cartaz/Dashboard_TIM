@@ -64,7 +64,11 @@ class SyncWorker(
                     if (updated != latest) {
                         runCatching { settingsStore.save(updated) }
                     }
-                    widgetStatus.markSyncSuccess()
+                    if (sessionStore.loadSession().hasToken()) {
+                        widgetStatus.markSyncSuccess()
+                    } else {
+                        widgetStatus.markNeedsLogin() // disconnected while this sync was running
+                    }
                     MonthlyUsageWidgetProvider.refreshAll(applicationContext)
                     Result.success()
                 }

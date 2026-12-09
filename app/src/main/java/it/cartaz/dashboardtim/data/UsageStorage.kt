@@ -413,10 +413,10 @@ class UsageStorage(context: Context) : StorageRepository {
         helper.close()
         val dbFile = appContext.getDatabasePath(DB_NAME)
         dbFile.parentFile?.mkdirs()
-        File("${dbFile.absolutePath}-wal").delete()
-        File("${dbFile.absolutePath}-shm").delete()
-        sourceFile.copyTo(dbFile, overwrite = true)
         try {
+            File("${dbFile.absolutePath}-wal").delete()
+            File("${dbFile.absolutePath}-shm").delete()
+            sourceFile.copyTo(dbFile, overwrite = true)
             helper = DbHelper(appContext)
             // Ensure all 4 schema tables exist even if imported from an older version
             createSchema(helper.writableDatabase)

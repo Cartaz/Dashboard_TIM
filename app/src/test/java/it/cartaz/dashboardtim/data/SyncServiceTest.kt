@@ -163,7 +163,8 @@ class SyncServiceTest {
             }
         }
         server.start()
-        val session = InMemorySession()
+        // Like the app: the session holding the token is saved before the sync starts.
+        val session = InMemorySession().apply { session = SavedSession(authToken = "tok") }
         return try {
             val client = TimApiClient(
                 authToken = "tok",
@@ -298,6 +299,7 @@ class SyncServiceTest {
                 ),
             )
             setLastSync(line, DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").format(LocalDateTime.now()))
+            setMetadata("history_month:$line", DateTimeFormatter.ofPattern("MM/yyyy").format(LocalDateTime.now()))
         }
         val (res, _, sessAndPaths) = runRoutedSync(
             spec = RouteSpec(
@@ -358,5 +360,37 @@ class SyncServiceTest {
         val header = "foo=bar; authToken=eyJhbGciOiJIUzI1NiJ9.abc; other=1"
         assertEquals("eyJhbGciOiJIUzI1NiJ9.abc", TimWebAuth.extractCookieValue(header, "authToken"))
         assertEquals(null, TimWebAuth.extractCookieValue("foo=bar; authToken= ; x=1", "authToken"))
+    }
+
+    @Test
+    fun skippedHistoryProfileIsRetriedOnTheNextSync() = runTest {
+        val storage = InMemoryStorage()
+        val firstSpec = RouteSpec(
+            aggrByProf = mapOf("PROF18" to ko(), "PROF17" to empty(), "PROF16" to aggr(1)),
+            datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
+        )
+        runRoutedSync(firstSpec, SyncRequest(msisdn = line, fullHistory = true), storage).first.getOrThrow()
+
+        val secondSpec = RouteSpec(
+            aggrByProf = mapOf("PROF18" to empty(), "PROF17" to empty(), "PROF16" to aggr(1)),
+            datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
+        )
+        val (_, _, second) = runRoutedSync(secondSpec, SyncRequest(msisdn = line, fullHistory = true), storage)
+        assertTrue("PROF18 must be retried, got ${second.second}", second.second.any { it.contains("PROF18") })
+
+        // Once every history profile committed, routine syncs in the same month skip them.
+        val (_, _, third) = runRoutedSync(secondSpec, SyncRequest(msisdn = line, fullHistory = true), storage)
+        assertTrue("Expected no PROF18 request, got ${third.second}", third.second.none { it.contains("PROF18") })
+    }
+
+    @Test
+    fun nonJsonHistoryResponseFailsTheSyncInsteadOfBeingSkipped() = runTest {
+        val (res, _, _) = runRoutedSync(
+            RouteSpec(
+                aggrByProf = mapOf("PROF18" to "<html>Manutenzione</html>", "PROF17" to empty(), "PROF16" to aggr(1)),
+                datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
+            ),
+        )
+        assertTrue("Expected an API error, got $res", res.exceptionOrNull() is DashboardError.Api)
     }
 }

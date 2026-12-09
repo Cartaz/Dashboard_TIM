@@ -137,7 +137,8 @@ object TimStreamParser {
         val r = JsonStreamReader(input)
         r.skipWs()
         if (r.peek() != '{'.code) {
-            throw DashboardError.Unavailable("Struttura risposta MyTIM non riconosciuta.")
+            // Not JSON (e.g. an HTML maintenance page): an error, not "no older months".
+            throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
         }
         r.advance()
 
