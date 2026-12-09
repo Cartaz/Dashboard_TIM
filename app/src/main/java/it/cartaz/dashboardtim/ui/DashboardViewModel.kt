@@ -40,6 +40,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 data class ToastBanner(
     val id: Long,
@@ -99,6 +101,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     val state: StateFlow<DashboardUiState> = _state.asStateFlow()
 
     private var syncJob: Job? = null
+    private var refreshJob: Job? = null
     private var toastSeq: Long = 0L
     private var pendingForceLoginFullHistory: Boolean = false
 
@@ -117,12 +120,46 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun refreshFromStorage(updateWidgets: Boolean = true) {
-        viewModelScope.launch {
+        // Latest request wins: an older snapshot must never land after a newer one.
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
+            // The background worker may have saved settings (e.g. a detected renewal day).
+            val diskSettings = withContext(Dispatchers.IO) { settingsStore.load() }
+            if (diskSettings != _state.value.settings) applySettingsToState(diskSettings)
+
             val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(_state.value) }
-            _state.value = snapshot
+            // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
+            _state.update { cur ->
+                cur.copy(
+                    msisdn = snapshot.msisdn,
+                    simLines = snapshot.simLines,
+                    hasSession = snapshot.hasSession,
+                    hasData = snapshot.hasData,
+                    totalMovementsCount = snapshot.totalMovementsCount,
+                    dataBounds = snapshot.dataBounds,
+                    lastSyncAt = snapshot.lastSyncAt,
+                    lastRenewalLabel = snapshot.lastRenewalLabel,
+                    storageError = snapshot.storageError,
+                    summary = snapshot.summary,
+                    rows = snapshot.rows,
+                    chartPoints = snapshot.chartPoints,
+                    selectedDayIso = cur.selectedDayIso.takeIf { iso -> snapshot.rows.any { it.isoDate == iso } }.orEmpty(),
+                )
+            }
             if (updateWidgets) {
                 MonthlyUsageWidgetProvider.refreshAll(app)
             }
+        }
+    }
+
+    private fun applySettingsToState(settings: AppSettings) {
+        _state.update { cur ->
+            val (start, end) = if (cur.presetMode == PresetMode.CYCLE) {
+                DateRanges.billingCycleForDate(LocalDate.now(), settings.renewalDay, cur.cycleOffset)
+            } else {
+                cur.startDate to cur.endDate
+            }
+            cur.copy(settings = settings, startDate = start, endDate = end)
         }
     }
 
@@ -371,6 +408,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                             )
                         }
                         widgetStatus.isSyncing = false
+                        MonthlyUsageWidgetProvider.refreshAll(app)
                     }
                     is SyncOutcome.Failure -> finishSyncError(outcome.error)
                 }
@@ -461,6 +499,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onWebLoginDismissed() {
         _state.update { it.copy(showLoginScreen = false) }
+        MonthlyUsageWidgetProvider.refreshAll(app)
     }
 
     fun cancelSync() {
@@ -470,7 +509,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun finishSyncSuccess(previousMsisdn: String, result: SyncResult) {
-        val curSettings = _state.value.settings
+        // Start from the saved file: the background worker may have changed it since the app loaded it.
+        val curSettings = runCatching { settingsStore.load() }.getOrDefault(_state.value.settings)
         val updatedSettings = SyncService.applySyncToSettings(curSettings, previousMsisdn, result)
         var settingsErr: String? = null
         if (updatedSettings != curSettings) {
@@ -587,9 +627,26 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearArchive() {
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { storage.clearAllData() }
+                // Months older than what MyTIM still serves cannot be downloaded again: keep a copy.
+                val backup = withContext(Dispatchers.IO) {
+                    val dir = File(app.filesDir, "backups").apply { mkdirs() }
+                    val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+                    val file = File(dir, "usage-$stamp.db")
+                    storage.backupTo(file)
+                    // Keep only the most recent copies.
+                    dir.listFiles { f -> f.name.startsWith("usage-") && f.name.endsWith(".db") }
+                        ?.sortedByDescending { it.name }
+                        ?.drop(MAX_ARCHIVE_BACKUPS)
+                        ?.forEach { it.delete() }
+                    storage.clearAllData()
+                    file
+                }
                 refreshFromStorage()
-                showToast("Archivio svuotato", "Tutti i movimenti locali sono stati rimossi.", isError = false)
+                showToast(
+                    "Archivio svuotato",
+                    "Movimenti locali rimossi. Copia di sicurezza salvata (${backup.name}).",
+                    isError = false,
+                )
             } catch (e: Exception) {
                 showToast("Errore archivio", e.message ?: "Impossibile svuotare l'archivio.", isError = true)
             }
@@ -682,3 +739,5 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         _state.update { if (it.toast?.id == id) it.copy(toast = null) else it }
     }
 }
+
+private const val MAX_ARCHIVE_BACKUPS = 5

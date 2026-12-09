@@ -164,7 +164,9 @@ object TimOAuth {
             throw DashboardError.Api("Errore di rete verso TIM: ${e.message ?: e.javaClass.simpleName}")
         }
 
-        if (code in 400..499) {
+        // Only 400/401 mean "this grant is dead" (KC020 refresh token not found, KC004 code not valid).
+        // Anything else (429, 408, 5xx…) is transient: the caller must keep the refresh token.
+        if (code == 400 || code == 401) {
             Log.i(TAG, "$what rejected: HTTP $code ${errorCodeOf(text)}")
             throw DashboardError.Auth("Sessione MyTIM scaduta: serve un nuovo accesso.")
         }

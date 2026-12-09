@@ -1,5 +1,6 @@
 package it.cartaz.dashboardtim.widget
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -25,6 +26,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.ZoneId
 
 /**
  * Responsive Home Screen Widget showing monthly MyTIM usage (2x2 compact, 4x2 medium, 4x3+ large).
@@ -53,7 +56,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 }
             }
 
-            Intent.ACTION_DATE_CHANGED,
+            ACTION_DAY_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
@@ -110,6 +113,9 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
 
     companion object {
         const val ACTION_WIDGET_REFRESH = "it.cartaz.dashboardtim.ACTION_WIDGET_REFRESH"
+
+        /** Sent by our own midnight alarm: `DATE_CHANGED` never reaches manifest receivers on API 26+. */
+        private const val ACTION_DAY_CHANGED = "it.cartaz.dashboardtim.ACTION_DAY_CHANGED"
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private val COLOR_ACCENT = Color.rgb(255, 102, 0)
@@ -143,6 +149,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
             )
             if (ids.isEmpty()) return
+            scheduleMidnightRefresh(appContext)
 
             val snapshot = WidgetSnapshot.load(appContext)
             val snapHash = snapshot.hashCode()
@@ -153,6 +160,25 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 val views = buildResponsiveRemoteViews(appContext, snapshot, options)
                 manager.updateAppWidget(id, views)
             }
+        }
+
+        /**
+         * Re-renders the widget just after midnight so the day count, daily budget and billing
+         * cycle move on even when auto-sync is off. Inexact and non-waking: no special permission,
+         * delivered at the first wake-up after midnight. Re-armed on every refresh.
+         */
+        private fun scheduleMidnightRefresh(context: Context) {
+            val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(context, MonthlyUsageWidgetProvider::class.java).setAction(ACTION_DAY_CHANGED)
+            val pending = PendingIntent.getBroadcast(
+                context,
+                202,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val nextMidnight = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault())
+                .toInstant().toEpochMilli() + 60_000L
+            alarms.set(AlarmManager.RTC, nextMidnight, pending)
         }
 
         private fun buildResponsiveRemoteViews(

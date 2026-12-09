@@ -100,4 +100,29 @@ class TimStreamParserTest {
         assertEquals(true, TimStreamParser.isValidIsoDateAscii("2024-02-29"))
         assertEquals(false, TimStreamParser.isValidIsoDateAscii("2026-02-29"))
     }
+
+    @Test(timeout = 5_000)
+    fun truncatedBodiesFailInsteadOfHanging() {
+        val truncated = listOf(
+            "{\"status\":\"OK\",\"sim\":[",
+            "{\"status\":\"OK\",\"sim\":[{\"msisdn\":\"3330000000\",",
+        )
+        for (body in truncated) {
+            assertThrows(DashboardError.Api::class.java) { TimStreamParser.parseSimLines(stream(body)) }
+        }
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseAggrDatiInfo(stream("{\"status\":\"OK\",\"movements\":["))
+        }
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseDatiPageInto(
+                stream("{\"status\":\"OK\",\"movements\":[{\"reqCategory\":\"DATI\",\"movementsDetails\":["),
+                "3330000000",
+                "PROF16",
+                MovementAccumulator(),
+            )
+        }
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseRenewals("3330000000", stream("{\"status\":\"OK\",\"movements\":["))
+        }
+    }
 }

@@ -1209,7 +1209,11 @@ internal class JsonStreamReader(private val input: InputStream) {
                     }
                 }
             }
-            else -> readBareToken()
+            // A value was expected: EOF or a stray delimiter means a truncated or malformed body.
+            // Without this the callers' array/object loops would spin forever on EOF.
+            else -> if (readBareToken().isEmpty()) {
+                throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
+            }
         }
     }
 

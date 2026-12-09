@@ -16,6 +16,7 @@ import it.cartaz.dashboardtim.data.SyncOutcome
 import it.cartaz.dashboardtim.data.SyncRequest
 import it.cartaz.dashboardtim.data.SyncService
 import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
+import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
 class SyncWorker(
@@ -80,6 +81,11 @@ class SyncWorker(
                     Result.retry()
                 }
             }
+        } catch (e: CancellationException) {
+            // Stopped by WorkManager (constraints lost, work replaced): not a sync error.
+            widgetStatus.isSyncing = false
+            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            throw e
         } catch (e: Exception) {
             widgetStatus.markSyncError(e.message ?: "Errore sincronizzazione.")
             MonthlyUsageWidgetProvider.refreshAll(applicationContext)

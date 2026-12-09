@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -15,6 +16,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -135,6 +137,7 @@ object TimWebAuth {
         var webView: WebView? = null
         val callback = AtomicReference<TimOAuth.Callback?>(null)
         val loginFormSinceMs = AtomicLong(0L)
+        val networkError = AtomicBoolean(false)
 
         try {
             withContext(Dispatchers.Main) {
@@ -169,6 +172,16 @@ object TimWebAuth {
                         }
                     }
 
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?,
+                    ) {
+                        if (request?.isForMainFrame == true && !TimOAuth.isRedirect(request.url?.toString())) {
+                            networkError.set(true)
+                        }
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
                         if (isLoginRedirectUrl(url)) {
                             loginFormSinceMs.compareAndSet(0L, System.currentTimeMillis())
@@ -181,6 +194,11 @@ object TimWebAuth {
             }
 
             while (callback.get() == null) {
+                if (networkError.get()) {
+                    throw DashboardError.Api(
+                        "Il sito ${TimDefaults.MYTIM_HOST} non risponde da questa connessione: riprova più tardi o cambia rete.",
+                    )
+                }
                 val now = System.currentTimeMillis()
                 if (now >= deadlineMs) return null
                 val since = loginFormSinceMs.get()
