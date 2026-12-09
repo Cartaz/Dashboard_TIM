@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dashboard TIM</string>
+    <string name="widget_name">Consumi mensili TIM</string>
+    <string name="widget_description">Mostra i giga rimanenti, il margine giornaliero e la proiezione sulla soglia TIM.</string>
+    <string name="widget_refresh_cd">Aggiorna consumi MyTIM</string>
+</resources>
