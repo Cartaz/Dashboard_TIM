@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.database.sqlite.SQLiteStatement
 import it.cartaz.dashboardtim.core.DailyUsage
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DataMovement
@@ -13,95 +14,144 @@ import it.cartaz.dashboardtim.core.RenewalEvent
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SummaryBuilder
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.OutputStream
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
  * Local SQLite archive with exact schema parity to the Linux desktop `usage.db`,
  * enabling seamless backup/import between desktop and Android.
+ *
+ * Concurrency model:
+ * - Read queries hold [rwLock].readLock(), allowing concurrent WAL reads without stalling behind writes.
+ * - Normal writes hold [rwLock].readLock() + [writeLock] and use [SQLiteDatabase.beginTransactionNonExclusive],
+ *   serializing writers while Android's WAL connection pool continues serving concurrent readers.
+ * - Only [importFrom] acquires [rwLock].writeLock() to drain all readers and writers before closing
+ *   and swapping the underlying [DbHelper].
  */
 class UsageStorage(context: Context) : StorageRepository {
 
     private val appContext = context.applicationContext
-    private val dbLock = Any()
-    private var helper: DbHelper = DbHelper(appContext)
+    private val rwLock = ReentrantReadWriteLock()
+    private val writeLock = ReentrantLock()
+    @Volatile
+    private var helper: DbHelper = DbHelper(appContext, rebuildOnInit = true)
 
-    private class DbHelper(context: Context) :
-        SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+    private class DbHelper(
+        context: Context,
+        private val rebuildOnInit: Boolean,
+    ) : SQLiteOpenHelper(context, UsageStorageSql.DB_NAME, null, UsageStorageSql.DB_VERSION) {
 
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
             db.enableWriteAheadLogging()
             // Crash-safe WAL mode with NORMAL sync (matches desktop storage.rs) + compact 2 MB cache.
-            db.rawQuery("PRAGMA synchronous=NORMAL", null).use { it.moveToFirst() }
-            db.rawQuery("PRAGMA temp_store=MEMORY", null).use { it.moveToFirst() }
-            db.rawQuery("PRAGMA cache_size=-2000", null).use { it.moveToFirst() }
+            db.rawQuery(UsageStorageSql.PRAGMA_SYNCHRONOUS_NORMAL, null).use { it.moveToFirst() }
+            db.rawQuery(UsageStorageSql.PRAGMA_TEMP_STORE_MEMORY, null).use { it.moveToFirst() }
+            db.rawQuery(UsageStorageSql.PRAGMA_CACHE_SIZE, null).use { it.moveToFirst() }
+            db.rawQuery(UsageStorageSql.PRAGMA_BUSY_TIMEOUT, null).use { it.moveToFirst() }
         }
 
         override fun onCreate(db: SQLiteDatabase) {
             createSchema(db)
+            if (rebuildOnInit) {
+                ensureDailyUsageReady(db)
+            }
         }
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             createSchema(db)
+            if (rebuildOnInit) {
+                rebuildDailyUsage(db)
+            }
+        }
+
+        override fun onOpen(db: SQLiteDatabase) {
+            super.onOpen(db)
+            if (rebuildOnInit && !db.isReadOnly) {
+                ensureDailyUsageReady(db)
+            }
         }
     }
 
-    private fun writableDb(): SQLiteDatabase = helper.writableDatabase
-    private fun readableDb(): SQLiteDatabase = helper.readableDatabase
+    private inline fun <T> withReadDb(block: (SQLiteDatabase) -> T): T {
+        val rl = rwLock.readLock()
+        rl.lock()
+        return try {
+            block(helper.readableDatabase)
+        } catch (e: DashboardError) {
+            throw e
+        } catch (e: Exception) {
+            throw DashboardError.Storage(e.message ?: "Errore database SQLite.")
+        } finally {
+            rl.unlock()
+        }
+    }
 
-    private inline fun <T> withDb(block: () -> T): T = synchronized(dbLock) {
+    private inline fun <T> withWriteDb(block: (SQLiteDatabase) -> T): T {
+        val rl = rwLock.readLock()
+        rl.lock()
         try {
+            writeLock.lock()
+            return try {
+                block(helper.writableDatabase)
+            } catch (e: DashboardError) {
+                throw e
+            } catch (e: Exception) {
+                throw DashboardError.Storage(e.message ?: "Errore database SQLite.")
+            } finally {
+                writeLock.unlock()
+            }
+        } finally {
+            rl.unlock()
+        }
+    }
+
+    private inline fun <T> withExclusiveLock(block: () -> T): T {
+        val wl = rwLock.writeLock()
+        wl.lock()
+        return try {
             block()
         } catch (e: DashboardError) {
             throw e
         } catch (e: Exception) {
             throw DashboardError.Storage(e.message ?: "Errore database SQLite.")
+        } finally {
+            wl.unlock()
         }
     }
 
-    override fun upsertSimLines(lines: List<SimLine>) = withDb {
+    override fun upsertSimLines(lines: List<SimLine>) = withWriteDb { db ->
         val valid = lines.filter { it.msisdn.isNotEmpty() }
-        if (valid.isEmpty()) return@withDb
+        if (valid.isEmpty()) return@withWriteDb
         val nowIso = LocalDateTime.now().format(ISO_DT_FMT)
-        val db = writableDb()
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
-            val stmt = db.compileStatement(
-                """
-                INSERT INTO sim_lines (msisdn, status, line_type, active, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(msisdn) DO UPDATE SET
-                    status = excluded.status,
-                    line_type = excluded.line_type,
-                    active = excluded.active,
-                    updated_at = excluded.updated_at
-                """.trimIndent(),
-            )
-            for (line in valid) {
-                stmt.clearBindings()
-                stmt.bindString(1, line.msisdn)
-                stmt.bindString(2, line.status)
-                stmt.bindString(3, line.lineType)
-                stmt.bindLong(4, if (line.active) 1L else 0L)
-                stmt.bindString(5, nowIso)
-                stmt.execute()
+            db.compileStatement(UsageStorageSql.UPSERT_SIM_LINE).use { stmt ->
+                for (line in valid) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, line.msisdn)
+                    stmt.bindString(2, line.status)
+                    stmt.bindString(3, line.lineType)
+                    stmt.bindLong(4, if (line.active) 1L else 0L)
+                    stmt.bindString(5, nowIso)
+                    stmt.execute()
+                }
             }
-            stmt.close()
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    override fun listSimLines(): List<SimLine> = withDb {
-        val db = readableDb()
+    override fun listSimLines(): List<SimLine> = withReadDb { db ->
         val result = mutableListOf<SimLine>()
-        db.rawQuery(
-            "SELECT msisdn, status, line_type, active FROM sim_lines ORDER BY active DESC, msisdn ASC",
-            null,
-        ).use { cursor ->
+        db.rawQuery(UsageStorageSql.QUERY_LIST_SIM_LINES, null).use { cursor ->
             while (cursor.moveToNext()) {
                 result.add(
                     SimLine(
@@ -114,10 +164,7 @@ class UsageStorage(context: Context) : StorageRepository {
             }
         }
         if (result.isEmpty()) {
-            db.rawQuery(
-                "SELECT DISTINCT msisdn FROM data_movements WHERE msisdn != '' ORDER BY msisdn ASC",
-                null,
-            ).use { cursor ->
+            db.rawQuery(UsageStorageSql.QUERY_LIST_SIM_LINES_FALLBACK, null).use { cursor ->
                 while (cursor.moveToNext()) {
                     result.add(SimLine(msisdn = cursor.getString(0)))
                 }
@@ -126,89 +173,99 @@ class UsageStorage(context: Context) : StorageRepository {
         result
     }
 
-    override fun upsertMovements(movements: List<DataMovement>) = withDb {
-        if (movements.isEmpty()) return@withDb
-        val db = writableDb()
-        db.beginTransaction()
+    override fun upsertMovements(movements: List<DataMovement>) = withWriteDb { db ->
+        if (movements.isEmpty()) return@withWriteDb
+        val batchSize = UsageStorageSql.MOVEMENT_BATCH_SIZE
+        val fullBatches = movements.size / batchSize
+        val remainder = movements.size % batchSize
+        val dirtyDays = LinkedHashSet<Pair<String, String>>()
+
+        db.beginTransactionNonExclusive()
         try {
-            val stmt = db.compileStatement(
-                """
-                INSERT INTO data_movements (
-                    msisdn, event_datetime, event_date, volume_raw,
-                    volume_bytes, description, amount, occurrence_index, source_profile
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(msisdn, event_datetime, volume_raw, description, occurrence_index)
-                DO UPDATE SET
-                    volume_bytes = excluded.volume_bytes,
-                    amount = excluded.amount,
-                    source_profile = excluded.source_profile
-                WHERE volume_bytes != excluded.volume_bytes
-                   OR amount != excluded.amount
-                   OR source_profile != excluded.source_profile
-                """.trimIndent(),
-            )
-            for (m in movements) {
-                stmt.clearBindings()
-                stmt.bindString(1, m.msisdn)
-                stmt.bindString(2, m.eventDatetime)
-                stmt.bindString(3, m.eventDate)
-                stmt.bindString(4, m.volumeRaw)
-                stmt.bindLong(5, m.volumeBytes)
-                stmt.bindString(6, m.description)
-                stmt.bindDouble(7, m.amount)
-                stmt.bindLong(8, m.occurrenceIndex.toLong())
-                stmt.bindString(9, m.sourceProfile)
-                stmt.execute()
+            if (fullBatches > 0) {
+                db.compileStatement(UsageStorageSql.BATCH_INSERT_MOVEMENTS_50).use { stmt ->
+                    for (b in 0 until fullBatches) {
+                        val start = b * batchSize
+                        stmt.clearBindings()
+                        for (k in 0 until batchSize) {
+                            bindMovement(stmt, k * 9, movements[start + k])
+                        }
+                        if (stmt.executeUpdateDelete() > 0) {
+                            for (k in 0 until batchSize) {
+                                val m = movements[start + k]
+                                dirtyDays.add(m.msisdn to m.eventDate)
+                            }
+                        }
+                    }
+                }
             }
-            stmt.close()
+            if (remainder > 0) {
+                val start = fullBatches * batchSize
+                db.compileStatement(UsageStorageSql.buildBatchInsertMovementsSql(remainder)).use { stmt ->
+                    stmt.clearBindings()
+                    for (k in 0 until remainder) {
+                        bindMovement(stmt, k * 9, movements[start + k])
+                    }
+                    if (stmt.executeUpdateDelete() > 0) {
+                        for (k in 0 until remainder) {
+                            val m = movements[start + k]
+                            dirtyDays.add(m.msisdn to m.eventDate)
+                        }
+                    }
+                }
+            }
+            if (dirtyDays.isNotEmpty()) {
+                db.compileStatement(UsageStorageSql.REFRESH_DAILY_USAGE_DAY).use { refreshStmt ->
+                    for ((msisdn, eventDate) in dirtyDays) {
+                        refreshStmt.clearBindings()
+                        refreshStmt.bindString(1, msisdn)
+                        refreshStmt.bindString(2, eventDate)
+                        refreshStmt.execute()
+                    }
+                }
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    override fun upsertRenewals(renewals: List<RenewalEvent>) = withDb {
-        if (renewals.isEmpty()) return@withDb
-        val db = writableDb()
-        db.beginTransaction()
+    private fun bindMovement(stmt: SQLiteStatement, base: Int, m: DataMovement) {
+        stmt.bindString(base + 1, m.msisdn)
+        stmt.bindString(base + 2, m.eventDatetime)
+        stmt.bindString(base + 3, m.eventDate)
+        stmt.bindString(base + 4, m.volumeRaw)
+        stmt.bindLong(base + 5, m.volumeBytes)
+        stmt.bindString(base + 6, m.description)
+        stmt.bindDouble(base + 7, m.amount)
+        stmt.bindLong(base + 8, m.occurrenceIndex.toLong())
+        stmt.bindString(base + 9, m.sourceProfile)
+    }
+
+    override fun upsertRenewals(renewals: List<RenewalEvent>) = withWriteDb { db ->
+        if (renewals.isEmpty()) return@withWriteDb
+        db.beginTransactionNonExclusive()
         try {
-            val stmt = db.compileStatement(
-                """
-                INSERT INTO renewals (msisdn, event_datetime, event_date, description, amount)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(msisdn, event_datetime, description)
-                DO UPDATE SET amount = excluded.amount
-                """.trimIndent(),
-            )
-            for (r in renewals) {
-                stmt.clearBindings()
-                stmt.bindString(1, r.msisdn)
-                stmt.bindString(2, r.eventDatetime)
-                stmt.bindString(3, r.eventDate)
-                stmt.bindString(4, r.description)
-                stmt.bindDouble(5, r.amount)
-                stmt.execute()
+            db.compileStatement(UsageStorageSql.UPSERT_RENEWAL).use { stmt ->
+                for (r in renewals) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, r.msisdn)
+                    stmt.bindString(2, r.eventDatetime)
+                    stmt.bindString(3, r.eventDate)
+                    stmt.bindString(4, r.description)
+                    stmt.bindDouble(5, r.amount)
+                    stmt.execute()
+                }
             }
-            stmt.close()
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    override fun renewals(msisdn: String): List<RenewalEvent> = withDb {
-        val db = readableDb()
+    override fun renewals(msisdn: String): List<RenewalEvent> = withReadDb { db ->
         val result = mutableListOf<RenewalEvent>()
-        db.rawQuery(
-            """
-            SELECT msisdn, event_datetime, event_date, description, amount
-            FROM renewals
-            WHERE msisdn = ?
-            ORDER BY event_datetime DESC
-            """.trimIndent(),
-            arrayOf(msisdn),
-        ).use { cursor ->
+        db.rawQuery(UsageStorageSql.QUERY_RENEWALS, arrayOf(msisdn)).use { cursor ->
             while (cursor.moveToNext()) {
                 result.add(
                     RenewalEvent(
@@ -224,11 +281,26 @@ class UsageStorage(context: Context) : StorageRepository {
         result
     }
 
+    override fun latestRenewal(msisdn: String): RenewalEvent? = withReadDb { db ->
+        db.rawQuery(UsageStorageSql.QUERY_LATEST_RENEWAL, arrayOf(msisdn)).use { cursor ->
+            if (cursor.moveToFirst()) {
+                RenewalEvent(
+                    msisdn = cursor.getString(0),
+                    eventDatetime = cursor.getString(1),
+                    eventDate = cursor.getString(2),
+                    description = cursor.getString(3),
+                    amount = cursor.getDouble(4),
+                )
+            } else {
+                null
+            }
+        }
+    }
+
     override fun setLastSync(msisdn: String, value: String): Unit =
         setMetadata("last_sync_at:$msisdn", value)
 
-    override fun setMetadata(key: String, value: String): Unit = withDb {
-        val db = writableDb()
+    override fun setMetadata(key: String, value: String): Unit = withWriteDb { db ->
         val cv = ContentValues().apply {
             put("key", key)
             put("value", value)
@@ -237,47 +309,45 @@ class UsageStorage(context: Context) : StorageRepository {
         Unit
     }
 
-    override fun getMetadata(key: String): String = withDb {
-        val db = readableDb()
-        db.rawQuery(
-            "SELECT value FROM sync_metadata WHERE key = ?",
-            arrayOf(key),
-        ).use { cursor ->
+    override fun getMetadata(key: String): String = withReadDb { db ->
+        db.rawQuery(UsageStorageSql.QUERY_METADATA_BY_KEY, arrayOf(key)).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
         }
     }
 
-    override fun lastSync(msisdn: String): String = withDb {
-        val db = readableDb()
-        db.rawQuery(
-            """
-            SELECT value FROM sync_metadata
-            WHERE key = 'last_sync_at:' || ?
-               OR (key = 'last_sync_at' AND NOT EXISTS (
-                   SELECT 1 FROM sync_metadata WHERE key LIKE 'last_sync_at:%'))
-            """.trimIndent(),
-            arrayOf(msisdn),
+    override fun lastSync(msisdn: String): String = withReadDb { db ->
+        val scoped = db.rawQuery(
+            UsageStorageSql.QUERY_METADATA_BY_KEY,
+            arrayOf("last_sync_at:$msisdn"),
         ).use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
+        }
+        if (scoped.isNotEmpty()) return@withReadDb scoped
+
+        val hasAnyScoped = db.rawQuery(UsageStorageSql.QUERY_HAS_ANY_SCOPED_LAST_SYNC, null).use { cursor ->
+            cursor.moveToFirst() && cursor.getLong(0) != 0L
+        }
+        if (hasAnyScoped) return@withReadDb ""
+
+        db.rawQuery(UsageStorageSql.QUERY_LEGACY_LAST_SYNC, null).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
         }
     }
 
-    override fun countMovements(msisdn: String): Long = withDb {
-        val db = readableDb()
-        db.rawQuery(
-            "SELECT COUNT(*) FROM data_movements WHERE msisdn = ?",
-            arrayOf(msisdn),
-        ).use { cursor ->
+    override fun hasMovements(msisdn: String): Boolean = withReadDb { db ->
+        db.rawQuery(UsageStorageSql.QUERY_HAS_MOVEMENTS, arrayOf(msisdn)).use { cursor ->
+            cursor.moveToFirst() && cursor.getLong(0) != 0L
+        }
+    }
+
+    override fun countMovements(msisdn: String): Long = withReadDb { db ->
+        db.rawQuery(UsageStorageSql.QUERY_COUNT_MOVEMENTS, arrayOf(msisdn)).use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0).coerceAtLeast(0L) else 0L
         }
     }
 
-    override fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = withDb {
-        val db = readableDb()
-        db.rawQuery(
-            "SELECT MIN(event_date), MAX(event_date) FROM data_movements WHERE msisdn = ?",
-            arrayOf(msisdn),
-        ).use { cursor ->
+    override fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = withReadDb { db ->
+        db.rawQuery(UsageStorageSql.QUERY_DATA_DATE_BOUNDS, arrayOf(msisdn, msisdn)).use { cursor ->
             if (cursor.moveToFirst()) {
                 val minS = if (cursor.isNull(0)) null else cursor.getString(0)
                 val maxS = if (cursor.isNull(1)) null else cursor.getString(1)
@@ -288,31 +358,27 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
+    override fun latestEventDate(msisdn: String): LocalDate? = withReadDb { db ->
+        db.rawQuery(UsageStorageSql.QUERY_LATEST_EVENT_DATE, arrayOf(msisdn)).use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                DateRanges.parseIsoDate(cursor.getString(0))
+            } else {
+                null
+            }
+        }
+    }
+
     override fun queryDailyUsageMap(
         msisdn: String,
         startDate: LocalDate,
         endDate: LocalDate,
-    ): Map<LocalDate, DailyUsage> = withDb {
-        if (endDate.isBefore(startDate) || msisdn.isEmpty()) return@withDb emptyMap()
+    ): Map<LocalDate, DailyUsage> = withReadDb { db ->
+        if (endDate.isBefore(startDate) || msisdn.isEmpty()) return@withReadDb emptyMap()
         val startIso = DateRanges.formatDateIso(startDate)
         val endIso = DateRanges.formatDateIso(endDate)
-        val db = readableDb()
         val byDate = LinkedHashMap<LocalDate, DailyUsage>()
         db.rawQuery(
-            """
-            SELECT
-                event_date,
-                SUM(volume_bytes) AS total_bytes,
-                COUNT(*) AS block_count,
-                MIN(substr(event_datetime, 12, 5)) AS first_time,
-                MAX(substr(event_datetime, 12, 5)) AS last_time
-            FROM data_movements
-            WHERE msisdn = ?
-              AND event_date >= ?
-              AND event_date <= ?
-            GROUP BY event_date
-            ORDER BY event_date ASC
-            """.trimIndent(),
+            UsageStorageSql.QUERY_DAILY_USAGE_RANGE,
             arrayOf(msisdn, startIso, endIso),
         ).use { cursor ->
             while (cursor.moveToNext()) {
@@ -353,32 +419,88 @@ class UsageStorage(context: Context) : StorageRepository {
         )
     }
 
+    /**
+     * Streams a consistent standalone copy of the SQLite archive (compatible with Linux desktop
+     * `usage.db`) directly to [out] in a single pass with a 64 KB buffer (zero temp file).
+     * Falls back to `VACUUM INTO` only if freelist pages exceed 10% of `page_count` or WAL
+     * truncation could not complete cleanly.
+     */
+    fun exportToStream(out: OutputStream): Unit = withWriteDb { db ->
+        exportLocked(db, out)
+    }
+
     /** Writes a consistent standalone copy of the SQLite archive (compatible with Linux desktop `usage.db`). */
-    fun backupTo(destFile: File) = withDb {
+    fun backupTo(destFile: File): Unit = withWriteDb { db ->
+        backupToLocked(db, destFile)
+    }
+
+    private fun exportLocked(db: SQLiteDatabase, out: OutputStream) {
+        val dbFile = appContext.getDatabasePath(UsageStorageSql.DB_NAME)
+        val checkpointOk = checkpointTruncate(db)
+        val pageCount = queryPragmaLong(db, UsageStorageSql.PRAGMA_PAGE_COUNT)
+        val freelistCount = queryPragmaLong(db, UsageStorageSql.PRAGMA_FREELIST_COUNT)
+
+        if (checkpointOk && dbFile.isFile && !UsageStorageSql.shouldVacuumBeforeExport(pageCount, freelistCount)) {
+            copyFileToStreamBuffered(dbFile, out)
+            out.flush()
+            return
+        }
+
+        val tmp = File(appContext.cacheDir, "dashboard-tim-export-${System.nanoTime()}.db")
+        try {
+            try {
+                db.execSQL("VACUUM INTO ?", arrayOf(tmp.absolutePath))
+                copyFileToStreamBuffered(tmp, out)
+            } catch (_: Exception) {
+                // Fallback for older SQLite (< 3.27)
+                db.rawQuery(UsageStorageSql.PRAGMA_WAL_CHECKPOINT_FULL, null).use { it.moveToFirst() }
+                copyFileToStreamBuffered(dbFile, out)
+            }
+            out.flush()
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    private fun backupToLocked(db: SQLiteDatabase, destFile: File) {
         if (destFile.exists()) destFile.delete()
-        val db = writableDb()
+        val dbFile = appContext.getDatabasePath(UsageStorageSql.DB_NAME)
+        val checkpointOk = checkpointTruncate(db)
+        val pageCount = queryPragmaLong(db, UsageStorageSql.PRAGMA_PAGE_COUNT)
+        val freelistCount = queryPragmaLong(db, UsageStorageSql.PRAGMA_FREELIST_COUNT)
+
+        if (checkpointOk && dbFile.isFile && !UsageStorageSql.shouldVacuumBeforeExport(pageCount, freelistCount)) {
+            copyFileBuffered(dbFile, destFile)
+            return
+        }
+
         try {
             db.execSQL("VACUUM INTO ?", arrayOf(destFile.absolutePath))
         } catch (_: Exception) {
             // Fallback for older SQLite (< 3.27)
-            db.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { it.moveToFirst() }
-            appContext.getDatabasePath(DB_NAME).copyTo(destFile, overwrite = true)
+            db.rawQuery(UsageStorageSql.PRAGMA_WAL_CHECKPOINT_FULL, null).use { it.moveToFirst() }
+            copyFileBuffered(dbFile, destFile)
         }
     }
 
     /**
      * Imports a desktop or previously exported `usage.db` archive after verifying its schema.
+     * Unconditionally rebuilds `daily_usage` so archives edited on desktop are always consistent.
      */
-    fun importFrom(sourceFile: File) = withDb {
+    fun importFrom(sourceFile: File) {
         if (!sourceFile.isFile || sourceFile.length() == 0L) {
             throw DashboardError.Storage("Il file selezionato è vuoto o non valido.")
         }
-        // Validate SQLite integrity and required tables in read-only mode before replacing
-        val probe = SQLiteDatabase.openDatabase(
-            sourceFile.absolutePath,
-            null,
-            SQLiteDatabase.OPEN_READONLY,
-        )
+        // Validate SQLite integrity and required tables in read-only mode before draining active readers.
+        val probe = try {
+            SQLiteDatabase.openDatabase(
+                sourceFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY,
+            )
+        } catch (e: Exception) {
+            throw DashboardError.Storage(e.message ?: "File database SQLite non valido.")
+        }
         try {
             val foundTables = mutableSetOf<String>()
             probe.rawQuery(
@@ -397,135 +519,164 @@ class UsageStorage(context: Context) : StorageRepository {
                 val nameIdx = c.getColumnIndexOrThrow("name")
                 while (c.moveToNext()) columns.add(c.getString(nameIdx))
             }
-            val missing = MOVEMENT_COLUMNS - columns
+            val missing = UsageStorageSql.MOVEMENT_COLUMNS - columns
             if (missing.isNotEmpty()) {
                 throw DashboardError.Storage(
                     "Archivio non compatibile: colonne mancanti (${missing.joinToString()}).",
                 )
             }
+        } catch (e: DashboardError) {
+            throw e
+        } catch (e: Exception) {
+            throw DashboardError.Storage(e.message ?: "Errore verifica archivio SQLite.")
         } finally {
             probe.close()
         }
 
-        // The current archive may hold months MyTIM no longer serves: keep a copy and roll back
-        // to it if the imported file cannot be opened.
-        val backup = backupToDir(BACKUP_PREFIX_IMPORT)
-        helper.close()
-        val dbFile = appContext.getDatabasePath(DB_NAME)
-        dbFile.parentFile?.mkdirs()
-        try {
-            File("${dbFile.absolutePath}-wal").delete()
-            File("${dbFile.absolutePath}-shm").delete()
-            sourceFile.copyTo(dbFile, overwrite = true)
-            helper = DbHelper(appContext)
-            // Ensure all 4 schema tables exist even if imported from an older version
-            createSchema(helper.writableDatabase)
-        } catch (e: Exception) {
-            runCatching { helper.close() }
-            File("${dbFile.absolutePath}-wal").delete()
-            File("${dbFile.absolutePath}-shm").delete()
-            backup.copyTo(dbFile, overwrite = true)
-            helper = DbHelper(appContext)
-            throw DashboardError.Storage("Import non riuscito, archivio precedente ripristinato: ${e.message}")
+        // Exclusive lock drains all active readers and writers before closing and swapping `helper`.
+        withExclusiveLock {
+            // The current archive may hold months MyTIM no longer serves: keep a copy and roll back
+            // to it if the imported file cannot be opened.
+            val backup = backupToDirLocked(helper.writableDatabase, BACKUP_PREFIX_IMPORT)
+            helper.close()
+            val dbFile = appContext.getDatabasePath(UsageStorageSql.DB_NAME)
+            dbFile.parentFile?.mkdirs()
+            try {
+                File("${dbFile.absolutePath}-wal").delete()
+                File("${dbFile.absolutePath}-shm").delete()
+                copyFileBuffered(sourceFile, dbFile)
+                helper = DbHelper(appContext, rebuildOnInit = false)
+                val newDb = helper.writableDatabase
+                // Ensure all schema tables exist and unconditionally rebuild daily_usage from data_movements.
+                createSchema(newDb)
+                rebuildDailyUsage(newDb)
+            } catch (e: Exception) {
+                runCatching { helper.close() }
+                File("${dbFile.absolutePath}-wal").delete()
+                File("${dbFile.absolutePath}-shm").delete()
+                copyFileBuffered(backup, dbFile)
+                helper = DbHelper(appContext, rebuildOnInit = true)
+                throw DashboardError.Storage("Import non riuscito, archivio precedente ripristinato: ${e.message}")
+            }
         }
     }
 
     /**
      * Writes a timestamped copy of the archive into `files/backups` and keeps only the most
-     * recent [MAX_BACKUPS] copies with the same [prefix].
+     * recent [UsageStorageSql.MAX_BACKUPS] copies with the same [prefix].
      */
-    fun backupToDir(prefix: String): File = withDb {
+    fun backupToDir(prefix: String): File = withWriteDb { db ->
+        backupToDirLocked(db, prefix)
+    }
+
+    private fun backupToDirLocked(db: SQLiteDatabase, prefix: String): File {
         val dir = File(appContext.filesDir, "backups").apply { mkdirs() }
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
         val file = File(dir, "$prefix-$stamp.db")
-        backupTo(file)
+        backupToLocked(db, file)
         dir.listFiles { f -> f.name.startsWith("$prefix-") && f.name.endsWith(".db") }
             ?.sortedByDescending { it.name }
-            ?.drop(MAX_BACKUPS)
+            ?.drop(UsageStorageSql.MAX_BACKUPS)
             ?.forEach { it.delete() }
-        file
+        return file
     }
 
-    override fun clearAllData() = withDb {
-        val db = writableDb()
-        db.beginTransaction()
+    override fun clearAllData(): Unit = withWriteDb { db ->
+        db.beginTransactionNonExclusive()
         try {
             db.delete("data_movements", null, null)
+            db.delete("daily_usage", null, null)
             db.delete("renewals", null, null)
             db.delete("sim_lines", null, null)
             db.delete("sync_metadata", null, null)
+            db.execSQL(UsageStorageSql.MARK_DAILY_USAGE_READY)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        // Reclaim freed pages and truncate WAL so clearing a large archive shrinks disk usage immediately.
+        db.execSQL("VACUUM")
+        db.rawQuery(UsageStorageSql.PRAGMA_WAL_CHECKPOINT_TRUNCATE, null).use { it.moveToFirst() }
+        Unit
     }
 
     companion object {
-        private const val DB_NAME = "usage.db"
-        private const val MAX_BACKUPS = 5
         const val BACKUP_PREFIX_CLEAR = "usage-cleared"
         const val BACKUP_PREFIX_IMPORT = "usage-before-import"
-        private val MOVEMENT_COLUMNS = setOf(
-            "msisdn", "event_datetime", "event_date", "volume_raw", "volume_bytes",
-            "description", "amount", "occurrence_index", "source_profile",
-        )
-        private const val DB_VERSION = 1
         private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
 
         private fun createSchema(db: SQLiteDatabase) {
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS data_movements (
-                    msisdn TEXT NOT NULL,
-                    event_datetime TEXT NOT NULL,
-                    event_date TEXT NOT NULL,
-                    volume_raw TEXT NOT NULL,
-                    volume_bytes INTEGER NOT NULL,
-                    description TEXT NOT NULL,
-                    amount REAL NOT NULL DEFAULT 0.0,
-                    occurrence_index INTEGER NOT NULL DEFAULT 0,
-                    source_profile TEXT NOT NULL DEFAULT 'PROF16',
-                    PRIMARY KEY (msisdn, event_datetime, volume_raw, description, occurrence_index)
-                )
-                """.trimIndent(),
-            )
-            db.execSQL(
-                """
-                CREATE INDEX IF NOT EXISTS idx_movements_msisdn_date
-                    ON data_movements (msisdn, event_date)
-                """.trimIndent(),
-            )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS renewals (
-                    msisdn TEXT NOT NULL,
-                    event_datetime TEXT NOT NULL,
-                    event_date TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    amount REAL NOT NULL DEFAULT 0.0,
-                    PRIMARY KEY (msisdn, event_datetime, description)
-                )
-                """.trimIndent(),
-            )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS sim_lines (
-                    msisdn TEXT PRIMARY KEY,
-                    status TEXT NOT NULL DEFAULT 'ATTIVO',
-                    line_type TEXT NOT NULL DEFAULT 'PP',
-                    active INTEGER NOT NULL DEFAULT 1,
-                    updated_at TEXT NOT NULL
-                )
-                """.trimIndent(),
-            )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS sync_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """.trimIndent(),
-            )
+            for (sql in UsageStorageSql.SCHEMA_STATEMENTS) {
+                db.execSQL(sql)
+            }
+        }
+
+        private fun ensureDailyUsageReady(db: SQLiteDatabase) {
+            val ready = db.rawQuery(
+                UsageStorageSql.QUERY_METADATA_BY_KEY,
+                arrayOf(UsageStorageSql.META_DAILY_USAGE_READY),
+            ).use { c ->
+                c.moveToFirst() && c.getString(0) == UsageStorageSql.META_DAILY_USAGE_READY_VAL
+            }
+            if (ready) {
+                val hasRollup = runCatching {
+                    db.rawQuery(UsageStorageSql.QUERY_HAS_ANY_DAILY_USAGE, null).use { c ->
+                        c.moveToFirst() && c.getLong(0) != 0L
+                    }
+                }.getOrNull()
+                if (hasRollup == true) return
+                if (hasRollup == false) {
+                    val hasMovements = db.rawQuery(UsageStorageSql.QUERY_HAS_ANY_MOVEMENTS, null).use { c ->
+                        c.moveToFirst() && c.getLong(0) != 0L
+                    }
+                    if (!hasMovements) return
+                }
+            }
+            createSchema(db)
+            rebuildDailyUsage(db)
+        }
+
+        private fun rebuildDailyUsage(db: SQLiteDatabase) {
+            db.beginTransactionNonExclusive()
+            try {
+                db.delete("daily_usage", null, null)
+                db.execSQL(UsageStorageSql.REBUILD_DAILY_USAGE)
+                db.execSQL(UsageStorageSql.MARK_DAILY_USAGE_READY)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
+
+        private fun checkpointTruncate(db: SQLiteDatabase): Boolean =
+            db.rawQuery(UsageStorageSql.PRAGMA_WAL_CHECKPOINT_TRUNCATE, null).use { c ->
+                if (c.moveToFirst()) {
+                    UsageStorageSql.isCheckpointComplete(c.getInt(0), c.getInt(1), c.getInt(2))
+                } else {
+                    false
+                }
+            }
+
+        private fun queryPragmaLong(db: SQLiteDatabase, sql: String): Long =
+            db.rawQuery(sql, null).use { c ->
+                if (c.moveToFirst()) c.getLong(0) else 0L
+            }
+
+        private fun copyFileToStreamBuffered(src: File, out: OutputStream) {
+            val buf = ByteArray(UsageStorageSql.IO_BUFFER_SIZE)
+            FileInputStream(src).use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                }
+            }
+        }
+
+        private fun copyFileBuffered(src: File, dst: File) {
+            FileOutputStream(dst).use { out ->
+                copyFileToStreamBuffered(src, out)
+            }
         }
     }
 }

@@ -393,4 +393,28 @@ class SyncServiceTest {
         )
         assertTrue("Expected an API error, got $res", res.exceptionOrNull() is DashboardError.Api)
     }
+
+    @Test
+    fun storageRepositoryDefaultHelpersStayConsistent() {
+        val storage = InMemoryStorage()
+        assertFalse(storage.hasMovements(line))
+        assertEquals(null, storage.latestEventDate(line))
+        assertEquals(null, storage.latestRenewal(line))
+
+        storage.upsertMovements(
+            listOf(
+                DataMovement(line, "2026-10-01T08:00:00", "2026-10-01", "1 MB", 1048576L, "d", 0.0, 0, "PROF17"),
+                DataMovement(line, "2026-11-28T10:00:00", "2026-11-28", "1 MB", 1048576L, "d", 0.0, 0, "PROF16"),
+            ),
+        )
+        storage.upsertRenewals(
+            listOf(
+                RenewalEvent(line, "2026-10-15T00:00:08", "2026-10-15", "Rinnovo", -9.99),
+                RenewalEvent(line, "2026-11-15T00:00:08", "2026-11-15", "Rinnovo", -9.99),
+            ),
+        )
+        assertTrue(storage.hasMovements(line))
+        assertEquals(LocalDate.of(2026, 11, 28), storage.latestEventDate(line))
+        assertEquals("2026-11-15", storage.latestRenewal(line)?.eventDate)
+    }
 }

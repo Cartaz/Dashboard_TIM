@@ -169,7 +169,7 @@ object SyncService {
         val thisMonth = now.format(MONTH_YEAR_FMT)
 
         fun selectProfiles(msisdn: String): Triple<List<String>, List<String>, Boolean> {
-            val hasExisting = storage.countMovements(msisdn) > 0L
+            val hasExisting = storage.hasMovements(msisdn)
             val lastSyncVal = storage.lastSync(msisdn)
             val syncedThisMonth = lastSyncVal.length >= 10 && lastSyncVal.substring(3, 10) == thisMonth
             // Closed months only need downloading once per month, and only once they really

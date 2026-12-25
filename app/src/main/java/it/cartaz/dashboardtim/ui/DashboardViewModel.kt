@@ -179,7 +179,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val hasData = totalCount > 0L
             val bounds = if (msisdn.isNotEmpty()) storage.dataDateBounds(msisdn) else (null to null)
             val lastRenewal = if (msisdn.isNotEmpty()) {
-                storage.renewals(msisdn).firstOrNull()?.let { r ->
+                storage.latestRenewal(msisdn)?.let { r ->
                     val d = DateRanges.parseIsoDate(r.eventDate)?.let(DateRanges::formatDateIt).orEmpty()
                     "$d · ${r.description}"
                 }.orEmpty()
@@ -687,13 +687,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val tmp = File(app.cacheDir, "dashboard-tim-export.db")
-                    try {
-                        storage.backupTo(tmp)
-                        outputStream.use { out -> tmp.inputStream().use { it.copyTo(out) } }
-                    } finally {
-                        tmp.delete()
-                    }
+                    outputStream.use { out -> storage.exportToStream(out) }
                 }
                 showToast(
                     "Archivio esportato",
@@ -712,10 +706,12 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 withContext(Dispatchers.IO) {
                     val tmp = File(app.cacheDir, "dashboard-tim-import.db")
                     try {
-                        tmp.outputStream().use { out -> inputStream.use { it.copyTo(out) } }
+                        tmp.outputStream().use { out -> inputStream.use { it.copyTo(out, bufferSize = 64 * 1024) } }
                         storage.importFrom(tmp)
                     } finally {
                         tmp.delete()
+                        File("${tmp.absolutePath}-wal").delete()
+                        File("${tmp.absolutePath}-shm").delete()
                     }
                 }
                 // Importing an archive does not log in: only clear the prompt if a session exists.

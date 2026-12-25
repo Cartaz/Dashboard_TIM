@@ -49,25 +49,24 @@ data class WidgetSnapshot(
                 .ifEmpty { session.msisdn }
                 .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
 
-            val totalCount = if (msisdn.isNotEmpty()) {
-                runCatching { storage.countMovements(msisdn) }.getOrDefault(0L)
+            val hasData = if (msisdn.isNotEmpty()) {
+                runCatching { storage.hasMovements(msisdn) }.getOrDefault(false)
             } else {
-                0L
+                false
             }
-            val hasData = totalCount > 0L
             val lastSyncAt = if (msisdn.isNotEmpty()) {
                 runCatching { storage.lastSync(msisdn) }.getOrDefault("")
             } else {
                 ""
             }
-            val bounds = if (msisdn.isNotEmpty()) {
-                runCatching { storage.dataDateBounds(msisdn) }.getOrDefault(null to null)
+            val latestDate = if (msisdn.isNotEmpty()) {
+                runCatching { storage.latestEventDate(msisdn) }.getOrNull()
             } else {
-                null to null
+                null
             }
 
             val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
-            val coveredTo = listOfNotNull(lastSyncDate, bounds.second).maxOrNull()
+            val coveredTo = listOfNotNull(lastSyncDate, latestDate).maxOrNull()
 
             val summary = if (msisdn.isNotEmpty()) {
                 runCatching {

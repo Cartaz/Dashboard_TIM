@@ -14,12 +14,15 @@ interface StorageRepository {
     fun upsertMovements(movements: List<DataMovement>)
     fun upsertRenewals(renewals: List<RenewalEvent>)
     fun renewals(msisdn: String): List<RenewalEvent>
+    fun latestRenewal(msisdn: String): RenewalEvent? = renewals(msisdn).firstOrNull()
     fun setLastSync(msisdn: String, value: String)
     fun lastSync(msisdn: String): String
     fun getMetadata(key: String): String = ""
     fun setMetadata(key: String, value: String) {}
+    fun hasMovements(msisdn: String): Boolean = countMovements(msisdn) > 0L
     fun countMovements(msisdn: String): Long
     fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?>
+    fun latestEventDate(msisdn: String): LocalDate? = dataDateBounds(msisdn).second
     fun queryDailyUsageMap(msisdn: String, startDate: LocalDate, endDate: LocalDate): Map<LocalDate, DailyUsage>
     fun buildPeriodSummary(
         msisdn: String,
