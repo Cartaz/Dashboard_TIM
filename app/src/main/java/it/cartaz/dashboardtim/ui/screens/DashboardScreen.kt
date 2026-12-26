@@ -29,9 +29,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import it.cartaz.dashboardtim.ui.components.AppIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -319,7 +319,7 @@ private fun HeaderCard(
                 if (state.hasData) {
                     IconButton(onClick = onExportCsv) {
                         Icon(
-                            imageVector = Icons.Rounded.Download,
+                            imageVector = AppIcons.Download,
                             contentDescription = "Esporta CSV",
                             tint = TimPalette.TextSecondary,
                         )
