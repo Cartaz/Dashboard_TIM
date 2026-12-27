@@ -8,8 +8,6 @@ import android.webkit.WebStorage
 import it.cartaz.dashboardtim.core.AppSettings
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.SavedSession
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -178,9 +176,9 @@ class SettingsStore internal constructor(private val settingsFile: File) {
         }
         val raw = runCatching { settingsFile.readText(StandardCharsets.UTF_8) }.getOrNull()
             ?: return AppSettings()
-        val parsed = AppSettings.fromJsonStr(raw)
-        val validJson = runCatching { Json.parseToJsonElement(raw) is JsonObject }.getOrDefault(false)
-        persistedOnDisk = validJson
+        val maybeParsed = AppSettings.parseJsonObjectOrNull(raw)
+        val parsed = maybeParsed ?: AppSettings()
+        persistedOnDisk = maybeParsed != null
         cachedSettings = parsed
         parsed
     }

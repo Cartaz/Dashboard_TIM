@@ -1,14 +1,5 @@
 package it.cartaz.dashboardtim.core
 
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.longOrNull
-import kotlinx.serialization.json.put
 import java.time.LocalDate
 import kotlin.math.max
 import kotlin.math.round
@@ -218,36 +209,82 @@ data class AppSettings(
 
     fun toJsonStr(): String {
         val norm = normalized()
-        val obj = buildJsonObject {
-            put("monthly_limit_gb", norm.monthlyLimitGb)
-            put("renewal_day", norm.renewalDay)
-            put("auto_detect_renewal_day", norm.autoDetectRenewalDay)
-            put("sync_history_months", norm.syncHistoryMonths)
-            put("active_msisdn", norm.activeMsisdn)
-            put("auto_sync_interval_hours", norm.autoSyncIntervalHours)
+        return buildString(192) {
+            append("{\n    \"monthly_limit_gb\": ").append(norm.monthlyLimitGb)
+            append(",\n    \"renewal_day\": ").append(norm.renewalDay)
+            append(",\n    \"auto_detect_renewal_day\": ").append(norm.autoDetectRenewalDay)
+            append(",\n    \"sync_history_months\": ").append(norm.syncHistoryMonths)
+            append(",\n    \"active_msisdn\": ")
+            FlatJson.appendQuotedString(this, norm.activeMsisdn)
+            append(",\n    \"auto_sync_interval_hours\": ").append(norm.autoSyncIntervalHours)
+            append("\n}")
         }
-        return prettyJson.encodeToString(JsonObject.serializer(), obj)
     }
 
     companion object {
-        private val prettyJson = Json { prettyPrint = true }
-
         /** Tolerant parser: ignores unknown keys and falls back to defaults for malformed fields. */
-        fun fromJsonStr(raw: String): AppSettings {
-            val obj = runCatching {
-                Json.parseToJsonElement(raw) as? JsonObject
-            }.getOrNull() ?: return AppSettings()
+        fun fromJsonStr(raw: String): AppSettings = parseJsonObjectOrNull(raw) ?: AppSettings()
 
+        /** Single-pass strict RFC-8259 object parse returning null when [raw] is not a valid JSON object. */
+        internal fun parseJsonObjectOrNull(raw: String): AppSettings? {
             val defaults = AppSettings()
-            fun prim(key: String): JsonPrimitive? = obj[key] as? JsonPrimitive
+            var monthlyLimitGb = defaults.monthlyLimitGb
+            var renewalDay = defaults.renewalDay
+            var autoDetectRenewalDay = defaults.autoDetectRenewalDay
+            var syncHistoryMonths = defaults.syncHistoryMonths
+            var activeMsisdn = defaults.activeMsisdn
+            var autoSyncIntervalHours = defaults.autoSyncIntervalHours
 
+            val valid = FlatJson.parseObject(raw) { key, kind, value ->
+                when (key) {
+                    "monthly_limit_gb" -> {
+                        monthlyLimitGb = if (kind == FlatJson.ValueKind.NUMBER || kind == FlatJson.ValueKind.STRING) {
+                            value.toDoubleOrNull() ?: defaults.monthlyLimitGb
+                        } else {
+                            defaults.monthlyLimitGb
+                        }
+                    }
+                    "renewal_day" -> {
+                        renewalDay = if (kind == FlatJson.ValueKind.NUMBER || kind == FlatJson.ValueKind.STRING) {
+                            value.toIntOrNull() ?: defaults.renewalDay
+                        } else {
+                            defaults.renewalDay
+                        }
+                    }
+                    "auto_detect_renewal_day" -> {
+                        autoDetectRenewalDay = if (kind == FlatJson.ValueKind.BOOLEAN || kind == FlatJson.ValueKind.STRING) {
+                            FlatJson.parseBooleanOrNull(value) ?: defaults.autoDetectRenewalDay
+                        } else {
+                            defaults.autoDetectRenewalDay
+                        }
+                    }
+                    "sync_history_months" -> {
+                        syncHistoryMonths = if (kind == FlatJson.ValueKind.BOOLEAN || kind == FlatJson.ValueKind.STRING) {
+                            FlatJson.parseBooleanOrNull(value) ?: defaults.syncHistoryMonths
+                        } else {
+                            defaults.syncHistoryMonths
+                        }
+                    }
+                    "active_msisdn" -> {
+                        activeMsisdn = if (kind == FlatJson.ValueKind.STRING) value else defaults.activeMsisdn
+                    }
+                    "auto_sync_interval_hours" -> {
+                        autoSyncIntervalHours = if (kind == FlatJson.ValueKind.NUMBER || kind == FlatJson.ValueKind.STRING) {
+                            value.toIntOrNull() ?: defaults.autoSyncIntervalHours
+                        } else {
+                            defaults.autoSyncIntervalHours
+                        }
+                    }
+                }
+            }
+            if (!valid) return null
             return AppSettings(
-                monthlyLimitGb = prim("monthly_limit_gb")?.doubleOrNull ?: defaults.monthlyLimitGb,
-                renewalDay = prim("renewal_day")?.intOrNull ?: defaults.renewalDay,
-                autoDetectRenewalDay = prim("auto_detect_renewal_day")?.booleanOrNull ?: defaults.autoDetectRenewalDay,
-                syncHistoryMonths = prim("sync_history_months")?.booleanOrNull ?: defaults.syncHistoryMonths,
-                activeMsisdn = prim("active_msisdn")?.takeIf { it.isString }?.content ?: defaults.activeMsisdn,
-                autoSyncIntervalHours = prim("auto_sync_interval_hours")?.intOrNull ?: defaults.autoSyncIntervalHours,
+                monthlyLimitGb = monthlyLimitGb,
+                renewalDay = renewalDay,
+                autoDetectRenewalDay = autoDetectRenewalDay,
+                syncHistoryMonths = syncHistoryMonths,
+                activeMsisdn = activeMsisdn,
+                autoSyncIntervalHours = autoSyncIntervalHours,
             ).normalized()
         }
     }
@@ -273,37 +310,47 @@ data class SavedSession(
     fun accessExpired(nowEpochSec: Long, marginSec: Long = 60): Boolean =
         accessExpiresAt != 0L && accessExpiresAt <= nowEpochSec + marginSec
 
-    fun toJsonStr(): String {
-        val obj = buildJsonObject {
-            put("auth_token", authToken.trim())
-            put("msisdn", msisdn.trim())
-            put("updated_at", updatedAt.trim())
-            put("refresh_token", refreshToken.trim())
-            put("access_expires_at", accessExpiresAt)
-            put("refresh_expires_at", refreshExpiresAt)
-        }
-        return Json.encodeToString(JsonObject.serializer(), obj)
+    fun toJsonStr(): String = buildString(256) {
+        append("{\"auth_token\":")
+        FlatJson.appendQuotedString(this, authToken.trim())
+        append(",\"msisdn\":")
+        FlatJson.appendQuotedString(this, msisdn.trim())
+        append(",\"updated_at\":")
+        FlatJson.appendQuotedString(this, updatedAt.trim())
+        append(",\"refresh_token\":")
+        FlatJson.appendQuotedString(this, refreshToken.trim())
+        append(",\"access_expires_at\":").append(accessExpiresAt)
+        append(",\"refresh_expires_at\":").append(refreshExpiresAt)
+        append('}')
     }
 
     companion object {
         fun fromJsonStr(raw: String): SavedSession {
-            val obj = runCatching {
-                Json.parseToJsonElement(raw) as? JsonObject
-            }.getOrNull() ?: return SavedSession()
+            var authToken = ""
+            var msisdn = ""
+            var updatedAt = ""
+            var refreshToken = ""
+            var accessExpiresAt = 0L
+            var refreshExpiresAt = 0L
 
-            fun str(key: String): String =
-                (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
-
-            fun long(key: String): Long =
-                (obj[key] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: 0L
-
+            val valid = FlatJson.parseObject(raw) { key, kind, value ->
+                when (key) {
+                    "auth_token" -> authToken = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "msisdn" -> msisdn = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "updated_at" -> updatedAt = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "refresh_token" -> refreshToken = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "access_expires_at" -> accessExpiresAt = if (kind == FlatJson.ValueKind.NUMBER) value.toLongOrNull() ?: 0L else 0L
+                    "refresh_expires_at" -> refreshExpiresAt = if (kind == FlatJson.ValueKind.NUMBER) value.toLongOrNull() ?: 0L else 0L
+                }
+            }
+            if (!valid) return SavedSession()
             return SavedSession(
-                authToken = str("auth_token"),
-                msisdn = str("msisdn"),
-                updatedAt = str("updated_at"),
-                refreshToken = str("refresh_token"),
-                accessExpiresAt = long("access_expires_at"),
-                refreshExpiresAt = long("refresh_expires_at"),
+                authToken = authToken,
+                msisdn = msisdn,
+                updatedAt = updatedAt,
+                refreshToken = refreshToken,
+                accessExpiresAt = accessExpiresAt,
+                refreshExpiresAt = refreshExpiresAt,
             )
         }
     }
