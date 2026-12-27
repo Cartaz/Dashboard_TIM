@@ -22,6 +22,7 @@ object TimPalette {
     val TextSecondary = Color(0xFF878787)
     val TextMuted = Color(0xFF636363)
     val Line = Color(0x10FFFFFF)
+    val BorderSubtle = Color(0xFF282828)
 
     val HighlightTop = Color(0x16FFFFFF)
     val ShadowBottom = Color(0x8A000000)

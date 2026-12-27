@@ -21,8 +21,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -38,17 +40,19 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import it.cartaz.dashboardtim.core.ChartPoint
+import it.cartaz.dashboardtim.core.SummaryBuilder
 import it.cartaz.dashboardtim.core.VolumeParser
 import it.cartaz.dashboardtim.ui.theme.TimPalette
-import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -124,7 +128,7 @@ fun NeuChip(
     val borderColor = when {
         danger -> TimPalette.DangerBorder
         selected || accent -> TimPalette.AccentBorder
-        else -> Color(0xFF282828)
+        else -> TimPalette.BorderSubtle
     }
     val textColor = when {
         !enabled -> TimPalette.TextMuted
@@ -151,6 +155,35 @@ fun NeuChip(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
         )
     }
+}
+
+@Composable
+fun neuTextFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = TimPalette.TextPrimary,
+    unfocusedTextColor = TimPalette.TextPrimary,
+    focusedContainerColor = TimPalette.SurfaceInset,
+    unfocusedContainerColor = TimPalette.SurfaceInset,
+    focusedBorderColor = TimPalette.Accent,
+    unfocusedBorderColor = TimPalette.BorderSubtle,
+    cursorColor = TimPalette.Accent,
+)
+
+@Composable
+fun SectionEyebrow(
+    text: String,
+    color: Color = TimPalette.TextMuted,
+    fontSize: TextUnit = 10.sp,
+    letterSpacing: TextUnit = 0.8.sp,
+    maxLines: Int = Int.MAX_VALUE,
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = letterSpacing,
+        maxLines = maxLines,
+    )
 }
 
 @Composable
@@ -314,15 +347,6 @@ fun UsageGaugeCanvas(
 
 private const val Y_TICKS = 4
 
-private fun computeChartMaxY(points: List<ChartPoint>, dailyBudgetGb: Double): Double {
-    val highest = max(dailyBudgetGb * 1.15, points.maxOfOrNull { it.gb } ?: 0.0)
-    var step = max(ceil(highest / Y_TICKS.toDouble()), 1.0)
-    if (step > 10.0) {
-        step = ceil(step / 5.0) * 5.0
-    }
-    return step * Y_TICKS.toDouble()
-}
-
 /**
  * Interactive daily bar chart with dashed budget reference line and tap-to-inspect tooltip.
  */
@@ -340,7 +364,6 @@ fun DailyBarChartCanvas(
     Column(modifier = modifier) {
         if (selectedPoint != null) {
             val gbStr = VolumeParser.formatGb(selectedPoint.gb, 2)
-            val blkWord = if (selectedPoint.blocks == 1L) "blocco" else "blocchi"
             NeuInsetCard(
                 radius = 12.dp,
                 selected = true,
@@ -361,7 +384,7 @@ fun DailyBarChartCanvas(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "$gbStr · ${selectedPoint.blocks} $blkWord",
+                        text = "$gbStr · ${VolumeParser.formatBlocksLabel(selectedPoint.blocks)}",
                         color = TimPalette.Accent,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
@@ -379,7 +402,7 @@ fun DailyBarChartCanvas(
             android.graphics.Paint().apply {
                 isAntiAlias = true
                 textSize = axisTextSizePx
-                color = android.graphics.Color.rgb(112, 112, 112)
+                color = TimPalette.TextMuted.toArgb()
                 textAlign = android.graphics.Paint.Align.RIGHT
             }
         }
@@ -414,7 +437,7 @@ fun DailyBarChartCanvas(
         ) {
             val plotW = max(20f, size.width - padLeftPx - padRightPx)
             val plotH = max(20f, size.height - padTopPx - padBottomPx)
-            val maxY = computeChartMaxY(points, dailyBudgetGb)
+            val maxY = SummaryBuilder.computeChartMaxY(points, dailyBudgetGb, Y_TICKS)
 
             // Gridlines + Y-axis labels
             for (t in 0..Y_TICKS) {
@@ -493,9 +516,9 @@ fun DailyBarChartCanvas(
 
                 if (i % labelStride == 0 || i == n - 1 || isSelected) {
                     xLabelPaint.color = if (isSelected || pt.isToday) {
-                        android.graphics.Color.rgb(225, 225, 225)
+                        TimPalette.TextPrimary.toArgb()
                     } else {
-                        android.graphics.Color.rgb(112, 112, 112)
+                        TimPalette.TextMuted.toArgb()
                     }
                     drawContext.canvas.nativeCanvas.drawText(
                         pt.dayNum,
@@ -521,7 +544,7 @@ fun RowUsageBar(
         modifier = modifier
             .height(6.dp)
             .clip(shape)
-            .background(Color(0xFF1D1D1D)),
+            .background(TimPalette.GaugeTrack),
     ) {
         if (clamped > 0f) {
             Box(

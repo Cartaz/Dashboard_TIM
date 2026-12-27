@@ -7,8 +7,10 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import androidx.compose.ui.graphics.toArgb
 import it.cartaz.dashboardtim.core.ChartPoint
-import kotlin.math.ceil
+import it.cartaz.dashboardtim.core.SummaryBuilder
+import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -20,16 +22,6 @@ import kotlin.math.sin
  * - Compact 14-day daily usage bar chart with dashed daily budget line
  */
 object WidgetGraphicsRenderer {
-
-    private val COLOR_ACCENT = Color.rgb(255, 102, 0)
-    private val COLOR_DANGER = Color.rgb(255, 77, 61)
-    private val COLOR_WARN = Color.rgb(255, 136, 38)
-    private val COLOR_TRACK = Color.rgb(32, 32, 32)
-    private val COLOR_BAR_NORMAL = Color.rgb(217, 87, 0)
-    private val COLOR_BAR_TODAY = Color.rgb(255, 145, 71)
-    private val COLOR_BAR_EMPTY = Color.rgb(44, 44, 44)
-    private val COLOR_AXIS = Color.rgb(112, 112, 112)
-    private val COLOR_TEXT_PRIMARY = Color.rgb(225, 225, 225)
 
     fun renderGaugeBitmap(
         sizePx: Int,
@@ -63,7 +55,7 @@ object WidgetGraphicsRenderer {
             style = Paint.Style.STROKE
             strokeWidth = strokeW
             strokeCap = Paint.Cap.ROUND
-            color = COLOR_TRACK
+            color = TimPalette.GaugeTrack.toArgb()
         }
         canvas.drawArc(oval, startAngle, sweepAngle, false, trackPaint)
 
@@ -92,9 +84,9 @@ object WidgetGraphicsRenderer {
             val activeSweep = sweepAngle * (fillPct / 100f)
             val isWarn = fillPct <= 15f
             val arcColor = when {
-                overLimit -> COLOR_DANGER
-                isWarn -> COLOR_WARN
-                else -> COLOR_ACCENT
+                overLimit -> TimPalette.Danger.toArgb()
+                isWarn -> TimPalette.GaugeWarn.toArgb()
+                else -> TimPalette.Accent.toArgb()
             }
             val glowColor = if (overLimit) {
                 Color.argb(56, 255, 77, 61)
@@ -141,11 +133,7 @@ object WidgetGraphicsRenderer {
         val plotW = max(20f, w - padLeft - padRight)
         val plotH = max(20f, h - padTop - padBottom)
 
-        val highest = max(
-            dailyBudgetGb * 1.15,
-            points.maxOfOrNull { it.gb } ?: 0.0,
-        )
-        val maxY = max(ceil(highest / 4.0) * 4.0, 4.0)
+        val maxY = SummaryBuilder.computeChartMaxY(points, dailyBudgetGb)
 
         // Subtle baseline & mid gridline
         val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -197,10 +185,10 @@ object WidgetGraphicsRenderer {
             val overBudget = dailyBudgetGb > 0.0 && pt.gb > dailyBudgetGb
 
             barPaint.color = when {
-                pt.gb <= 0.0 -> COLOR_BAR_EMPTY
-                overBudget -> COLOR_DANGER
-                pt.isToday -> COLOR_BAR_TODAY
-                else -> COLOR_BAR_NORMAL
+                pt.gb <= 0.0 -> TimPalette.BarEmpty.toArgb()
+                overBudget -> TimPalette.Danger.toArgb()
+                pt.isToday -> TimPalette.BarToday.toArgb()
+                else -> TimPalette.BarNormal.toArgb()
             }
 
             val r = min(4f * density, min(barW * 0.5f, barH * 0.5f))
@@ -211,7 +199,7 @@ object WidgetGraphicsRenderer {
             canvas.drawPath(path, barPaint)
 
             if (i % stride == 0 || i == n - 1 || pt.isToday) {
-                labelPaint.color = if (pt.isToday) COLOR_TEXT_PRIMARY else COLOR_AXIS
+                labelPaint.color = (if (pt.isToday) TimPalette.TextPrimary else TimPalette.TextMuted).toArgb()
                 canvas.drawText(pt.dayNum, centerX, h - 3f * density, labelPaint)
             }
         }

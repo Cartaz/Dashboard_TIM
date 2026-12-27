@@ -211,4 +211,6 @@ object VolumeParser {
         }
         return out.toString()
     }
+
+    fun formatBlocksLabel(blocks: Long): String = if (blocks == 1L) "1 blocco" else "$blocks blocchi"
 }

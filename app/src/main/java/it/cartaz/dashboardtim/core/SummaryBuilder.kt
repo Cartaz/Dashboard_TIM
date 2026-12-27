@@ -1,6 +1,8 @@
 package it.cartaz.dashboardtim.core
 
 import java.time.LocalDate
+import kotlin.math.ceil
+import kotlin.math.max
 
 object SummaryBuilder {
 
@@ -124,14 +126,14 @@ object SummaryBuilder {
 
         val out = ArrayList<DailyRowItem>(filtered.size)
         for (item in filtered) {
-            val blocksLabel = when {
-                item.blockCount == 0L -> when {
+            val blocksLabel = if (item.blockCount == 0L) {
+                when {
                     item.day.isAfter(today) -> "In arrivo"
                     item.day.isAfter(summary.dataThrough) -> "Non sincronizzato"
                     else -> "Nessun traffico"
                 }
-                item.blockCount == 1L -> "1 blocco"
-                else -> "${item.blockCount} blocchi"
+            } else {
+                VolumeParser.formatBlocksLabel(item.blockCount)
             }
 
             val gb = item.totalGb()
@@ -170,6 +172,15 @@ object SummaryBuilder {
             )
         }
         return out
+    }
+
+    fun computeChartMaxY(points: List<ChartPoint>, dailyBudgetGb: Double, ticks: Int = 4): Double {
+        val highest = max(dailyBudgetGb * 1.15, points.maxOfOrNull { it.gb } ?: 0.0)
+        var step = max(ceil(highest / ticks.toDouble()), 1.0)
+        if (step > 10.0) {
+            step = ceil(step / 5.0) * 5.0
+        }
+        return step * ticks.toDouble()
     }
 
     /** Renders the daily summary CSV (CRLF line endings matching desktop) with zero regex. */

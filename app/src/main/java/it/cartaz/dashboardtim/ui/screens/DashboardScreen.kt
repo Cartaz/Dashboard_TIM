@@ -38,7 +38,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -72,7 +71,9 @@ import it.cartaz.dashboardtim.ui.components.NeuChip
 import it.cartaz.dashboardtim.ui.components.NeuInsetCard
 import it.cartaz.dashboardtim.ui.components.NeuRaisedCard
 import it.cartaz.dashboardtim.ui.components.RowUsageBar
+import it.cartaz.dashboardtim.ui.components.SectionEyebrow
 import it.cartaz.dashboardtim.ui.components.UsageGaugeCanvas
+import it.cartaz.dashboardtim.ui.components.neuTextFieldColors
 import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlinx.coroutines.delay
 
@@ -85,8 +86,7 @@ fun DashboardScreen(
     onOpenCustomRange: () -> Unit,
     onDismissCustomRange: () -> Unit,
     onApplyCustomRange: (String, String) -> Unit,
-    onSyncNow: () -> Unit,
-    onLoginAndSync: () -> Unit,
+    onSync: () -> Unit,
     onCancelSync: () -> Unit,
     onExportCsv: () -> Unit,
     onImportDb: () -> Unit,
@@ -112,7 +112,7 @@ fun DashboardScreen(
             isRefreshing = pulledToRefresh && state.syncing,
             onRefresh = {
                 pulledToRefresh = true
-                if (state.hasSession) onSyncNow() else onLoginAndSync()
+                onSync()
             },
             modifier = Modifier.fillMaxSize(),
         ) {
@@ -130,7 +130,7 @@ fun DashboardScreen(
                 item(key = "header") {
                     HeaderCard(
                         state = state,
-                        onSync = { if (state.hasSession) onSyncNow() else onLoginAndSync() },
+                        onSync = onSync,
                         onCancelSync = onCancelSync,
                         onExportCsv = onExportCsv,
                         onOpenSettings = onOpenSettings,
@@ -158,7 +158,7 @@ fun DashboardScreen(
                     item(key = "welcome") {
                         WelcomeCard(
                             state = state,
-                            onConnect = { if (state.hasSession) onSyncNow() else onLoginAndSync() },
+                            onConnect = onSync,
                             onImportDb = onImportDb,
                         )
                     }
@@ -557,13 +557,7 @@ private fun GaugeCard(state: DashboardUiState) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "SOGLIA GIGA",
-                        color = TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp,
-                    )
+                    SectionEyebrow(text = "SOGLIA GIGA", letterSpacing = 1.sp)
                     Text(
                         text = "Giga rimanenti",
                         color = TimPalette.TextPrimary,
@@ -596,11 +590,9 @@ private fun GaugeCard(state: DashboardUiState) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(top = 18.dp),
                 ) {
-                    Text(
+                    SectionEyebrow(
                         text = eyebrow,
                         color = if (isOver) TimPalette.Danger else TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp,
                     )
                     Text(
@@ -781,11 +773,9 @@ private fun KpiTile(
         modifier = modifier,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
+            SectionEyebrow(
                 text = eyebrow,
-                color = TimPalette.TextMuted,
                 fontSize = 9.5.sp,
-                fontWeight = FontWeight.Bold,
                 letterSpacing = 0.7.sp,
                 maxLines = 1,
             )
@@ -821,13 +811,7 @@ private fun ChartCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "ANDAMENTO GIORNALIERO",
-                        color = TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp,
-                    )
+                    SectionEyebrow(text = "ANDAMENTO GIORNALIERO", letterSpacing = 1.sp)
                     Text(
                         text = "Consumo giorno per giorno",
                         color = TimPalette.TextPrimary,
@@ -870,13 +854,7 @@ private fun DailyListHeaderCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column {
-                Text(
-                    text = "DETTAGLIO GIORNALIERO",
-                    color = TimPalette.TextMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                )
+                SectionEyebrow(text = "DETTAGLIO GIORNALIERO", letterSpacing = 1.sp)
                 Text(
                     text = meta,
                     color = TimPalette.TextSecondary,
@@ -992,15 +970,7 @@ private fun CustomRangeDialog(
     var fromText by remember { mutableStateOf(initialStart) }
     var toText by remember { mutableStateOf(initialEnd) }
 
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = TimPalette.TextPrimary,
-        unfocusedTextColor = TimPalette.TextPrimary,
-        focusedContainerColor = TimPalette.SurfaceInset,
-        unfocusedContainerColor = TimPalette.SurfaceInset,
-        focusedBorderColor = TimPalette.Accent,
-        unfocusedBorderColor = Color(0xFF2C2C2C),
-        cursorColor = TimPalette.Accent,
-    )
+    val fieldColors = neuTextFieldColors()
 
     AlertDialog(
         onDismissRequest = onDismiss,

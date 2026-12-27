@@ -29,7 +29,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -54,6 +53,8 @@ import it.cartaz.dashboardtim.ui.DashboardUiState
 import it.cartaz.dashboardtim.ui.components.NeuChip
 import it.cartaz.dashboardtim.ui.components.NeuInsetCard
 import it.cartaz.dashboardtim.ui.components.NeuRaisedCard
+import it.cartaz.dashboardtim.ui.components.SectionEyebrow
+import it.cartaz.dashboardtim.ui.components.neuTextFieldColors
 import it.cartaz.dashboardtim.ui.theme.TimPalette
 import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 import java.util.Locale
@@ -121,15 +122,7 @@ fun SettingsScreen(
         )
     }
 
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = TimPalette.TextPrimary,
-        unfocusedTextColor = TimPalette.TextPrimary,
-        focusedContainerColor = TimPalette.SurfaceInset,
-        unfocusedContainerColor = TimPalette.SurfaceInset,
-        focusedBorderColor = TimPalette.Accent,
-        unfocusedBorderColor = Color(0xFF282828),
-        cursorColor = TimPalette.Accent,
-    )
+    val fieldColors = neuTextFieldColors()
 
     Column(
         modifier = Modifier
@@ -153,13 +146,7 @@ fun SettingsScreen(
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "PREFERENZE",
-                    color = TimPalette.TextMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                )
+                SectionEyebrow(text = "PREFERENZE", letterSpacing = 1.sp)
                 Text(
                     text = "Impostazioni",
                     color = TimPalette.TextPrimary,
@@ -192,13 +179,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "SOGLIA MENSILE (GB)",
-                                color = TimPalette.TextMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp,
-                            )
+                            SectionEyebrow(text = "SOGLIA MENSILE (GB)")
                             Spacer(modifier = Modifier.height(6.dp))
                             OutlinedTextField(
                                 value = limitText,
@@ -211,13 +192,7 @@ fun SettingsScreen(
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "GIORNO RINNOVO (1–31)",
-                                color = TimPalette.TextMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp,
-                            )
+                            SectionEyebrow(text = "GIORNO RINNOVO (1–31)")
                             Spacer(modifier = Modifier.height(6.dp))
                             OutlinedTextField(
                                 value = renewalText,
@@ -263,13 +238,7 @@ fun SettingsScreen(
                             contentDescription = null,
                             tint = TimPalette.Accent,
                         )
-                        Text(
-                            text = "WIDGET HOME & AGGIORNAMENTO",
-                            color = TimPalette.TextMuted,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp,
-                        )
+                        SectionEyebrow(text = "WIDGET HOME & AGGIORNAMENTO", fontSize = 10.5.sp)
                     }
 
                     NeuChip(
@@ -325,13 +294,7 @@ fun SettingsScreen(
             if (state.simLines.size > 1) {
                 NeuRaisedCard(radius = 22.dp, contentPadding = PaddingValues(16.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = "LINEA ATTIVA",
-                            color = TimPalette.TextMuted,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp,
-                        )
+                        SectionEyebrow(text = "LINEA ATTIVA")
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -361,13 +324,7 @@ fun SettingsScreen(
                     } else {
                         " · Accesso richiesto"
                     }
-                    Text(
-                        text = "ACCOUNT MYTIM & ARCHIVIO",
-                        color = TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp,
-                    )
+                    SectionEyebrow(text = "ACCOUNT MYTIM & ARCHIVIO")
                     Text(
                         text = "$msisdnFmt$sessSuffix",
                         color = TimPalette.TextSecondary,

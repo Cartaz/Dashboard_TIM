@@ -8,7 +8,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -16,12 +15,14 @@ import android.os.Bundle
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
+import androidx.compose.ui.graphics.toArgb
 import it.cartaz.dashboardtim.DashboardTimApplication
 import it.cartaz.dashboardtim.MainActivity
 import it.cartaz.dashboardtim.R
 import it.cartaz.dashboardtim.core.PeriodPhase
 import it.cartaz.dashboardtim.core.VolumeParser
 import it.cartaz.dashboardtim.sync.SyncScheduler
+import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -97,13 +98,13 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         private const val ACTION_DAY_CHANGED = "it.cartaz.dashboardtim.ACTION_DAY_CHANGED"
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        private val COLOR_ACCENT = Color.rgb(255, 102, 0)
-        private val COLOR_DANGER = Color.rgb(255, 77, 61)
-        private val COLOR_SUCCESS = Color.rgb(76, 195, 138)
-        private val COLOR_WARN = Color.rgb(255, 136, 38)
-        private val COLOR_TEXT_PRIMARY = Color.rgb(225, 225, 225)
-        private val COLOR_TEXT_SECONDARY = Color.rgb(135, 135, 135)
-        private val COLOR_TEXT_MUTED = Color.rgb(106, 106, 106)
+        private val COLOR_ACCENT = TimPalette.Accent.toArgb()
+        private val COLOR_DANGER = TimPalette.Danger.toArgb()
+        private val COLOR_SUCCESS = TimPalette.Success.toArgb()
+        private val COLOR_WARN = TimPalette.GaugeWarn.toArgb()
+        private val COLOR_TEXT_PRIMARY = TimPalette.TextPrimary.toArgb()
+        private val COLOR_TEXT_SECONDARY = TimPalette.TextSecondary.toArgb()
+        private val COLOR_TEXT_MUTED = TimPalette.TextMuted.toArgb()
 
         private fun isNetworkConnected(context: Context): Boolean {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

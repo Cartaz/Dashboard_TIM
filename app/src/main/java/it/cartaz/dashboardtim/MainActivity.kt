@@ -109,8 +109,7 @@ class MainActivity : ComponentActivity() {
                             onOpenCustomRange = viewModel::openCustomRangeDialog,
                             onDismissCustomRange = viewModel::dismissCustomRangeDialog,
                             onApplyCustomRange = viewModel::applyCustomRange,
-                            onSyncNow = { viewModel.startSync(forceLogin = false) },
-                            onLoginAndSync = { viewModel.startSync(forceLogin = true) },
+                            onSync = { viewModel.startSync(forceLogin = !state.hasSession) },
                             onCancelSync = viewModel::cancelSync,
                             onExportCsv = {
                                 csvExportLauncher.launch(viewModel.suggestedCsvFilename())
