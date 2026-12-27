@@ -64,33 +64,24 @@ data class WidgetSnapshot(
                 null to null
             }
 
-            val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
-            val coveredTo = listOfNotNull(lastSyncDate, bounds.second).maxOrNull()
+            val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, bounds.second)
 
-            val summary = if (msisdn.isNotEmpty()) {
+            val summary = msisdn.takeIf { it.isNotEmpty() }?.let {
                 runCatching {
                     storage.buildPeriodSummary(
-                        msisdn = msisdn,
+                        msisdn = it,
                         startDate = startDate,
                         endDate = endDate,
                         limitGb = settings.monthlyLimitGb,
                         today = today,
                         lastSync = coveredTo,
                     )
-                }.getOrElse {
-                    SummaryBuilder.buildPeriodSummaryFromMap(
-                        startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
-                    )
-                }
-            } else {
-                SummaryBuilder.buildPeriodSummaryFromMap(
-                    startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
-                )
-            }
+                }.getOrNull()
+            } ?: SummaryBuilder.buildPeriodSummaryFromMap(
+                startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
+            )
 
-            val isStale = hasData &&
-                summary.phase == PeriodPhase.CURRENT &&
-                summary.dataThrough.isBefore(today)
+            val isStale = summary.isStale(hasData, today)
 
             // Take up to last 14 days up to today (or end of cycle) for the large widget chart
             val allPoints = SummaryBuilder.buildChartPoints(summary, today)

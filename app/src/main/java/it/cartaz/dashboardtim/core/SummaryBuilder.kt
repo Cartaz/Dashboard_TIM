@@ -4,6 +4,11 @@ import java.time.LocalDate
 
 object SummaryBuilder {
 
+    fun computeCoveredTo(lastSyncAt: String, maxEventDate: LocalDate?): LocalDate? {
+        val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
+        return listOfNotNull(lastSyncDate, maxEventDate).maxOrNull()
+    }
+
     /**
      * Builds a complete [PeriodSummary] for [startDate]..[endDate] inclusive from
      * sparse per-day aggregates, filling missing days with zero usage.

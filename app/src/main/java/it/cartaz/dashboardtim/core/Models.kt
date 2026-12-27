@@ -119,6 +119,9 @@ data class PeriodSummary(
         if (elapsedDays <= 0) return usedGb()
         return avgDailyGb() * totalDays.toDouble()
     }
+
+    fun isStale(hasData: Boolean, today: LocalDate = LocalDate.now()): Boolean =
+        hasData && phase == PeriodPhase.CURRENT && dataThrough.isBefore(today)
 }
 
 data class ParsedMovements(

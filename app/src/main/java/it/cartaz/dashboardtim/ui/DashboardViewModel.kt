@@ -9,7 +9,6 @@ import it.cartaz.dashboardtim.core.ChartPoint
 import it.cartaz.dashboardtim.core.DailyRowItem
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DateRanges
-import it.cartaz.dashboardtim.core.PeriodPhase
 import it.cartaz.dashboardtim.core.PeriodSummary
 import it.cartaz.dashboardtim.core.PresetMode
 import it.cartaz.dashboardtim.core.RenewalDetection
@@ -50,7 +49,10 @@ data class ToastBanner(
 )
 
 data class DashboardUiState(
-    val settings: AppSettings = AppSettings(),
+    val settings: AppSettings,
+    val startDate: LocalDate,
+    val endDate: LocalDate,
+    val summary: PeriodSummary,
     val msisdn: String = "",
     val simLines: List<SimLine> = emptyList(),
     val hasSession: Boolean = false,
@@ -62,19 +64,9 @@ data class DashboardUiState(
     val storageError: String? = null,
     val presetMode: PresetMode = PresetMode.CYCLE,
     val cycleOffset: Int = 0,
-    val startDate: LocalDate = LocalDate.now(),
-    val endDate: LocalDate = LocalDate.now(),
     val sortMode: SortMode = SortMode.DATE_DESC,
     val hideZeroDays: Boolean = false,
     val selectedDayIso: String = "",
-    val summary: PeriodSummary = SummaryBuilder.buildPeriodSummaryFromMap(
-        LocalDate.now(),
-        LocalDate.now(),
-        TimDefaults.DEFAULT_MONTHLY_LIMIT_GB,
-        emptyMap(),
-        LocalDate.now(),
-        null,
-    ),
     val rows: List<DailyRowItem> = emptyList(),
     val chartPoints: List<ChartPoint> = emptyList(),
     val syncing: Boolean = false,
@@ -84,8 +76,7 @@ data class DashboardUiState(
     val showCustomRangeDialog: Boolean = false,
     val toast: ToastBanner? = null,
 ) {
-    fun isStale(today: LocalDate = LocalDate.now()): Boolean =
-        hasData && summary.phase == PeriodPhase.CURRENT && summary.dataThrough.isBefore(today)
+    fun isStale(today: LocalDate = LocalDate.now()): Boolean = summary.isStale(hasData, today)
 }
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -96,7 +87,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val settingsStore = app.settingsStore
     private val widgetStatus = app.widgetStatusStore
 
-    private val _state = MutableStateFlow(DashboardUiState())
+    private val _state = MutableStateFlow(initialUiState(settingsStore.load()))
     val state: StateFlow<DashboardUiState> = _state.asStateFlow()
 
     private var syncJob: Job? = null
@@ -105,17 +96,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private var pendingForceLoginFullHistory: Boolean = false
 
     init {
-        val loadedSettings = settingsStore.load()
-        val today = LocalDate.now()
-        val (start, end) = DateRanges.billingCycleForDate(today, loadedSettings.renewalDay, 0)
-        _state.update {
-            it.copy(
-                settings = loadedSettings,
-                startDate = start,
-                endDate = end,
-            )
-        }
         refreshFromStorage()
+    }
+
+    private fun initialUiState(settings: AppSettings): DashboardUiState {
+        val today = LocalDate.now()
+        val (start, end) = DateRanges.billingCycleForDate(today, settings.renewalDay, 0)
+        return DashboardUiState(
+            settings = settings,
+            startDate = start,
+            endDate = end,
+            summary = SummaryBuilder.buildPeriodSummaryFromMap(
+                start, end, settings.monthlyLimitGb, emptyMap(), today, null,
+            ),
+        )
     }
 
     fun refreshFromStorage(updateWidgets: Boolean = true) {
@@ -157,23 +151,29 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun cycleRangeOrCurrent(cur: DashboardUiState, renewalDay: Int): Pair<LocalDate, LocalDate> =
+        if (cur.presetMode == PresetMode.CYCLE) {
+            DateRanges.billingCycleForDate(LocalDate.now(), renewalDay, cur.cycleOffset)
+        } else {
+            cur.startDate to cur.endDate
+        }
+
     private fun applySettingsToState(settings: AppSettings) {
         _state.update { cur ->
-            val (start, end) = if (cur.presetMode == PresetMode.CYCLE) {
-                DateRanges.billingCycleForDate(LocalDate.now(), settings.renewalDay, cur.cycleOffset)
-            } else {
-                cur.startDate to cur.endDate
-            }
+            val (start, end) = cycleRangeOrCurrent(cur, settings.renewalDay)
             cur.copy(settings = settings, startDate = start, endDate = end)
         }
     }
 
     private fun readStorageSnapshot(current: DashboardUiState): DashboardUiState {
         val today = LocalDate.now()
-        val hasSession = sessionStore.loadSession().hasToken()
+        val session = sessionStore.loadSession()
+        val hasSession = session.hasToken()
         return try {
             val simLines = storage.listSimLines()
-            val msisdn = resolveMsisdn(current.settings, simLines)
+            val msisdn = current.settings.activeMsisdn
+                .ifEmpty { session.msisdn }
+                .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
             val lastSyncAt = if (msisdn.isNotEmpty()) storage.lastSync(msisdn) else ""
             val totalCount = if (msisdn.isNotEmpty()) storage.countMovements(msisdn) else 0L
             val hasData = totalCount > 0L
@@ -186,7 +186,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 ""
             }
-            val coveredTo = computeCoveredTo(lastSyncAt, bounds.second)
+            val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, bounds.second)
             val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
             val summary = if (msisdn.isNotEmpty()) {
                 storage.buildPeriodSummary(msisdn, current.startDate, current.endDate, limitGb, today, coveredTo)
@@ -236,18 +236,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 selectedDayIso = "",
             )
         }
-    }
-
-    private fun resolveMsisdn(settings: AppSettings, simLines: List<SimLine>): String {
-        if (settings.activeMsisdn.isNotEmpty()) return settings.activeMsisdn
-        val savedMsisdn = sessionStore.loadSession().msisdn
-        if (savedMsisdn.isNotEmpty()) return savedMsisdn
-        return simLines.firstOrNull()?.msisdn.orEmpty()
-    }
-
-    private fun computeCoveredTo(lastSyncAt: String, maxEventDate: LocalDate?): LocalDate? {
-        val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
-        return listOfNotNull(lastSyncDate, maxEventDate).maxOrNull()
     }
 
     private fun periodLimitGb(
@@ -360,6 +348,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun launchSyncJob(fallbackError: String, block: suspend () -> Unit) {
+        syncJob = viewModelScope.launch {
+            try {
+                block()
+            } catch (_: CancellationException) {
+                finishSyncCancelled()
+            } catch (e: DashboardError) {
+                finishSyncError(e)
+            } catch (e: Exception) {
+                finishSyncError(DashboardError.Api(e.message ?: fallbackError))
+            }
+        }
+    }
+
     fun startSync(forceLogin: Boolean = false) {
         if (_state.value.syncing) {
             showToast("Operazione in corso", "Sincronizzazione già in corso.", isError = true)
@@ -375,7 +377,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        syncJob = viewModelScope.launch {
+        launchSyncJob("Errore imprevisto.") {
             _state.update {
                 it.copy(
                     syncing = true,
@@ -390,38 +392,30 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 fullHistory = pendingForceLoginFullHistory,
             )
 
-            try {
-                val outcome = withContext(Dispatchers.IO) {
-                    SyncService.runAutoSync(
-                        context = app,
-                        storage = storage,
-                        sessionStore = sessionStore,
-                        request = request,
-                    ) { progress ->
-                        _state.update { it.copy(syncStatusText = progress) }
-                    }
+            val outcome = withContext(Dispatchers.IO) {
+                SyncService.runAutoSync(
+                    context = app,
+                    storage = storage,
+                    sessionStore = sessionStore,
+                    request = request,
+                ) { progress ->
+                    _state.update { it.copy(syncStatusText = progress) }
                 }
-                when (outcome) {
-                    is SyncOutcome.Success -> finishSyncSuccess(currentMsisdn, outcome.result)
-                    is SyncOutcome.NeedsInteractiveLogin -> {
-                        _state.update {
-                            it.copy(
-                                syncing = false,
-                                syncStatusText = "",
-                                showLoginScreen = true,
-                            )
-                        }
-                        widgetStatus.isSyncing = false
-                        MonthlyUsageWidgetProvider.refreshAll(app)
+            }
+            when (outcome) {
+                is SyncOutcome.Success -> finishSyncSuccess(currentMsisdn, outcome.result)
+                is SyncOutcome.NeedsInteractiveLogin -> {
+                    _state.update {
+                        it.copy(
+                            syncing = false,
+                            syncStatusText = "",
+                            showLoginScreen = true,
+                        )
                     }
-                    is SyncOutcome.Failure -> finishSyncError(outcome.error)
+                    widgetStatus.isSyncing = false
+                    MonthlyUsageWidgetProvider.refreshAll(app)
                 }
-            } catch (_: CancellationException) {
-                finishSyncCancelled()
-            } catch (e: DashboardError) {
-                finishSyncError(e)
-            } catch (e: Exception) {
-                finishSyncError(DashboardError.Api(e.message ?: "Errore imprevisto."))
+                is SyncOutcome.Failure -> finishSyncError(outcome.error)
             }
         }
     }
@@ -429,7 +423,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun openInteractiveLoginFlow() {
         if (_state.value.syncing) return
         pendingForceLoginFullHistory = true
-        syncJob = viewModelScope.launch {
+        launchSyncJob("Errore connessione MyTIM.") {
             _state.update {
                 it.copy(
                     showSettings = false,
@@ -437,21 +431,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     syncStatusText = "Verifica connessione a MyTIM…",
                 )
             }
-            try {
-                withContext(Dispatchers.IO) { TimApiClient.checkMyTimReachable() }
-                _state.update {
-                    it.copy(
-                        syncing = false,
-                        syncStatusText = "",
-                        showLoginScreen = true,
-                    )
-                }
-            } catch (_: CancellationException) {
-                finishSyncCancelled()
-            } catch (e: DashboardError) {
-                finishSyncError(e)
-            } catch (e: Exception) {
-                finishSyncError(DashboardError.Api(e.message ?: "Errore connessione MyTIM."))
+            withContext(Dispatchers.IO) { TimApiClient.checkMyTimReachable() }
+            _state.update {
+                it.copy(
+                    syncing = false,
+                    syncStatusText = "",
+                    showLoginScreen = true,
+                )
             }
         }
     }
@@ -474,27 +460,19 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         widgetStatus.isSyncing = true
         MonthlyUsageWidgetProvider.refreshAll(app)
 
-        syncJob = viewModelScope.launch {
+        launchSyncJob("Errore imprevisto.") {
             val request = SyncRequest(
                 msisdn = currentMsisdn,
                 fullHistory = _state.value.settings.syncHistoryMonths,
                 forceFullHistory = pendingForceLoginFullHistory,
             )
-            try {
-                val client = TimApiClient(token)
-                val result = withContext(Dispatchers.IO) {
-                    SyncService.syncWithClient(storage, sessionStore, request, client) { progress ->
-                        _state.update { it.copy(syncStatusText = progress) }
-                    }
+            val client = TimApiClient(token)
+            val result = withContext(Dispatchers.IO) {
+                SyncService.syncWithClient(storage, sessionStore, request, client) { progress ->
+                    _state.update { it.copy(syncStatusText = progress) }
                 }
-                finishSyncSuccess(currentMsisdn, result)
-            } catch (_: CancellationException) {
-                finishSyncCancelled()
-            } catch (e: DashboardError) {
-                finishSyncError(e)
-            } catch (e: Exception) {
-                finishSyncError(DashboardError.Api(e.message ?: "Errore imprevisto."))
             }
+            finishSyncSuccess(currentMsisdn, result)
         }
     }
 
@@ -529,12 +507,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
         widgetStatus.markSyncSuccess()
 
-        val cur = _state.value
-        val (nextStart, nextEnd) = if (cur.presetMode == PresetMode.CYCLE) {
-            DateRanges.billingCycleForDate(LocalDate.now(), updatedSettings.renewalDay, cur.cycleOffset)
-        } else {
-            cur.startDate to cur.endDate
-        }
+        val (nextStart, nextEnd) = cycleRangeOrCurrent(_state.value, updatedSettings.renewalDay)
 
         _state.update {
             it.copy(
@@ -605,12 +578,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        val cur = _state.value
-        val (s, e) = if (cur.presetMode == PresetMode.CYCLE) {
-            DateRanges.billingCycleForDate(LocalDate.now(), updated.renewalDay, cur.cycleOffset)
-        } else {
-            cur.startDate to cur.endDate
-        }
+        val (s, e) = cycleRangeOrCurrent(_state.value, updated.renewalDay)
         _state.update {
             it.copy(
                 settings = updated,
