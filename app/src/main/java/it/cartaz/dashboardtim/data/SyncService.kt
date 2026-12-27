@@ -11,6 +11,7 @@ import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SyncResult
 import it.cartaz.dashboardtim.core.TimDefaults
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -191,6 +192,50 @@ object SyncService {
             }
         }
 
+        fun CoroutineScope.launchSyncJobs(
+            msisdn: String,
+            profiles: List<String>,
+            renewalProfiles: List<String>,
+            allowShortcut: Boolean,
+        ) = profiles.associateWith { prof ->
+            async {
+                runCatching { downloadProfile(client, storage, msisdn, prof, todayIso, allowShortcut) }
+            }
+        } to renewalProfiles.associateWith { prof ->
+            async { runCatching { client.getRenewals(msisdn, prof) } }
+        }
+
+        suspend fun fetchDefaultLine(lines: List<SimLine>): SyncResult {
+            val defaultLine = lines.firstOrNull { it.active } ?: lines.firstOrNull()
+                ?: throw DashboardError.Api("Nessuna linea mobile attiva trovata sull'account MyTIM.")
+            storage.upsertSimLines(lines)
+            val msisdn = defaultLine.msisdn
+            saveSessionNow(sessionStore, client.authToken, msisdn, now)
+            val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
+            return supervisorScope {
+                onProgress(
+                    if (profiles.size > 1) {
+                        "Scarico consumi in parallelo (${profiles.size} periodi)…"
+                    } else {
+                        "Scarico consumi recenti da MyTIM…"
+                    },
+                )
+                val (profileJobs, renewalJobs) = launchSyncJobs(msisdn, profiles, renewalProfiles, shortcut)
+                commitDownloadedData(
+                    storage = storage,
+                    msisdn = msisdn,
+                    lineReplaced = true,
+                    profiles = profiles,
+                    profileJobs = profileJobs,
+                    renewalProfiles = renewalProfiles,
+                    renewalJobs = renewalJobs,
+                    now = now,
+                    onCancelOthers = { coroutineContext.cancelChildren() },
+                    onProgress = onProgress,
+                )
+            }
+        }
+
         // Speculative parallel fetch when msisdn is already known (99% of routine refreshes).
         val speculativeMsisdn = request.msisdn.trim()
         if (speculativeMsisdn.isNotEmpty()) {
@@ -198,16 +243,9 @@ object SyncService {
             return supervisorScope {
                 onProgress("Connessione e scarico consumi da MyTIM…")
                 val linesJob = async { client.getSimLines() }
-                val profileJobs = specProfiles.associateWith { prof ->
-                    async {
-                        runCatching {
-                            downloadProfile(client, storage, speculativeMsisdn, prof, todayIso, allowShortcut)
-                        }
-                    }
-                }
-                val renewalJobs = specRenewalProfiles.associateWith { prof ->
-                    async { runCatching { client.getRenewals(speculativeMsisdn, prof) } }
-                }
+                val (profileJobs, renewalJobs) = launchSyncJobs(
+                    speculativeMsisdn, specProfiles, specRenewalProfiles, allowShortcut,
+                )
 
                 val lines: List<SimLine> = try {
                     linesJob.await()
@@ -216,15 +254,8 @@ object SyncService {
                     throw e
                 }
 
-                val defaultLine = lines.firstOrNull { it.active } ?: lines.firstOrNull()
-                if (defaultLine == null) {
-                    coroutineContext.cancelChildren()
-                    throw DashboardError.Api("Nessuna linea mobile attiva trovata sull'account MyTIM.")
-                }
-                storage.upsertSimLines(lines)
-
-                val lineReplaced = lines.none { it.msisdn == speculativeMsisdn }
-                if (!lineReplaced) {
+                if (lines.any { it.msisdn == speculativeMsisdn }) {
+                    storage.upsertSimLines(lines)
                     saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
                     return@supervisorScope commitDownloadedData(
                         storage = storage,
@@ -240,69 +271,15 @@ object SyncService {
                     )
                 }
 
-                // Line changed on account: cancel speculative jobs and fetch for defaultLine
+                // Line changed on account (or empty): cancel speculative jobs and fetch for defaultLine
                 coroutineContext.cancelChildren()
-                val msisdn = defaultLine.msisdn
-                saveSessionNow(sessionStore, client.authToken, msisdn, now)
-                val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
-                fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, now, todayIso, shortcut, onProgress)
+                fetchDefaultLine(lines)
             }
         }
 
         // First-time sync (no preferred MSISDN yet): fetch lines first, then all profiles in parallel.
         onProgress("Lettura linea attiva da MyTIM…")
-        val lines = client.getSimLines()
-        val defaultLine = lines.firstOrNull { it.active } ?: lines.firstOrNull()
-            ?: throw DashboardError.Api("Nessuna linea mobile attiva trovata sull'account MyTIM.")
-        storage.upsertSimLines(lines)
-
-        val msisdn = defaultLine.msisdn
-        saveSessionNow(sessionStore, client.authToken, msisdn, now)
-        val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
-        return fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, now, todayIso, shortcut, onProgress)
-    }
-
-    private suspend fun fetchAndCommit(
-        storage: StorageRepository,
-        client: TimApiClient,
-        msisdn: String,
-        lineReplaced: Boolean,
-        profiles: List<String>,
-        renewalProfiles: List<String>,
-        now: LocalDateTime,
-        todayIso: String,
-        allowShortcut: Boolean,
-        onProgress: (String) -> Unit,
-    ): SyncResult = supervisorScope {
-        onProgress(
-            if (profiles.size > 1) {
-                "Scarico consumi in parallelo (${profiles.size} periodi)…"
-            } else {
-                "Scarico consumi recenti da MyTIM…"
-            },
-        )
-        val profileJobs = profiles.associateWith { prof ->
-            async {
-                runCatching {
-                    downloadProfile(client, storage, msisdn, prof, todayIso, allowShortcut)
-                }
-            }
-        }
-        val renewalJobs = renewalProfiles.associateWith { prof ->
-            async { runCatching { client.getRenewals(msisdn, prof) } }
-        }
-        commitDownloadedData(
-            storage = storage,
-            msisdn = msisdn,
-            lineReplaced = lineReplaced,
-            profiles = profiles,
-            profileJobs = profileJobs,
-            renewalProfiles = renewalProfiles,
-            renewalJobs = renewalJobs,
-            now = now,
-            onCancelOthers = { coroutineContext.cancelChildren() },
-            onProgress = onProgress,
-        )
+        return fetchDefaultLine(client.getSimLines())
     }
 
     private suspend fun commitDownloadedData(
