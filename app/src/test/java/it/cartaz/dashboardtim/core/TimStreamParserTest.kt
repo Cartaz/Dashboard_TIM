@@ -13,13 +13,19 @@ class TimStreamParserTest {
 
     @Test
     fun streamParsesSimLinesAndEscapes() {
-        val json = """{"status":"OK","extra":{"nested":[1,2,{"a":"b"}]},"sim":[{"prefix":"333","msisdn":"0000000","stato":"ATTIVO","type":"PP","active":true},{"fullMsisdn":"3339999999","active":false}]}"""
+        val json = """{"status":"OK","extra":{"nested":[1,2,{"a":"b"}]},"sim":[{"prefix":"333","msisdn":"0000000","stato":"ATTIVO","type":"PP","active":true},{"prefix":"333","msisdn":"3330000000","stato":"ATTIVO","type":"PP"},{"fullMsisdn":"3339999999","active":false}]}"""
         val lines = TimStreamParser.parseSimLines(stream(json))
-        assertEquals(2, lines.size)
+        assertEquals(3, lines.size)
         assertEquals("3330000000", lines[0].msisdn)
         assertEquals(true, lines[0].active)
-        assertEquals("3339999999", lines[1].msisdn)
-        assertEquals(false, lines[1].active)
+        assertEquals("3330000000", lines[1].msisdn)
+        assertEquals(true, lines[1].active)
+        assertEquals("3339999999", lines[2].msisdn)
+        assertEquals(false, lines[2].active)
+
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseSimLines(stream("""{"status":"KO"}"""))
+        }
     }
 
     @Test
@@ -49,6 +55,7 @@ class TimStreamParserTest {
                     {"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"Traff. \"dati\" \u00e0","amount":0},
                     {"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"Traff. \"dati\" \u00e0","amount":0},
                     {"dateTime":"2026-11-28T10:00:00","volume":"10.00 MB","desc":"Altro","amount":0},
+                    {"dateTime":"2026-11-28T10:30:00","volume":"0 B","desc":"Zero","amount":0},
                     {"dateTime":"ieri","volume":"1 MB","desc":"bad"},
                     {"dateTime":"2026-11-28T11:00:00","volume":"1.234,56 MB","desc":"bad"}
                 ]}
@@ -59,13 +66,19 @@ class TimStreamParserTest {
         assertEquals(2, meta.totalPages)
         assertEquals("evt1", meta.lastEventId)
         assertEquals("cdr1", meta.lastEventCdrKey)
-        assertEquals(5, meta.rawDetailCount)
-        assertEquals(3, acc.movements.size)
+        assertEquals(6, meta.rawDetailCount)
+        assertEquals(4, acc.movements.size)
         assertEquals(2, acc.skipped)
         assertEquals(0, acc.movements[0].occurrenceIndex)
         assertEquals(1, acc.movements[1].occurrenceIndex)
         assertEquals(0, acc.movements[2].occurrenceIndex)
+        assertEquals(192L * 1024L * 1024L, acc.movements[0].volumeBytes)
+        assertEquals(0L, acc.movements[3].volumeBytes)
         assertEquals("Traff. \"dati\" à", acc.movements[0].description)
+
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseDatiPageInto(stream("""{"status":"KO"}"""), "3330000000", "PROF16", MovementAccumulator())
+        }
     }
 
     @Test
@@ -99,6 +112,9 @@ class TimStreamParserTest {
         assertEquals(-9.99, list[0].amount, 1e-6)
         assertEquals(true, TimStreamParser.isValidIsoDateAscii("2024-02-29"))
         assertEquals(false, TimStreamParser.isValidIsoDateAscii("2026-02-29"))
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseRenewals("3330000000", stream("""{"status":"KO"}"""))
+        }
     }
 
     @Test(timeout = 5_000)
