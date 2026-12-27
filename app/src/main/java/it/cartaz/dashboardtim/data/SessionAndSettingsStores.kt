@@ -103,12 +103,6 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         }
     }
 
-    fun clearSession() {
-        clearSessionFileOnly()
-        clearWebCookiesOnly()
-        clearWebStorageOnly()
-    }
-
     private fun decryptWithKeyRetry(iv: ByteArray, cipherText: ByteArray): ByteArray {
         fun decrypt(key: SecretKey): ByteArray {
             val cipher = Cipher.getInstance(TRANSFORMATION)

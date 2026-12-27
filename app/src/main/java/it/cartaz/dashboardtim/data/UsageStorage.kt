@@ -1,6 +1,5 @@
 package it.cartaz.dashboardtim.data
 
-import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
@@ -578,26 +577,6 @@ class UsageStorage(context: Context) : StorageRepository {
             )
         }
 
-    override fun setLastSync(msisdn: String, value: String): Unit =
-        setMetadata("last_sync_at:$msisdn", value)
-
-    override fun setMetadata(key: String, value: String): Unit = withWriteDb {
-        val db = writableDb()
-        val cv = ContentValues().apply {
-            put("key", key)
-            put("value", value)
-        }
-        dataVersionCounter.incrementAndGet()
-        cachedArchiveMeta = null
-        try {
-            db.insertWithOnConflict("sync_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        } finally {
-            cachedArchiveMeta = null
-            dataVersionCounter.incrementAndGet()
-        }
-        Unit
-    }
-
     override fun setMetadataBatch(entries: Map<String, String>) = withWriteDb {
         if (entries.isEmpty()) return@withWriteDb
         val db = writableDb()
@@ -644,16 +623,6 @@ class UsageStorage(context: Context) : StorageRepository {
             null,
         ).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
-        }
-    }
-
-    override fun countMovements(msisdn: String): Long = withReadDb {
-        val db = readableDb()
-        db.rawQuery(
-            "SELECT COALESCE(SUM(block_count), 0) FROM daily_usage_summary WHERE msisdn = ?",
-            arrayOf(msisdn),
-        ).use { cursor ->
-            if (cursor.moveToFirst()) cursor.getLong(0).coerceAtLeast(0L) else 0L
         }
     }
 

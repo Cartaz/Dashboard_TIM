@@ -96,11 +96,9 @@ class SyncServiceTest {
         val movements = LinkedHashMap<String, DataMovement>()
         val renewals = LinkedHashMap<String, RenewalEvent>()
         val metadata = LinkedHashMap<String, String>()
-        val countMovementsCalls = AtomicInteger(0)
         val hasMovementsCalls = AtomicInteger(0)
         val upsertSimLinesCalls = AtomicInteger(0)
         val upsertRenewalsCalls = AtomicInteger(0)
-        val setMetadataCalls = AtomicInteger(0)
         val setMetadataBatchCalls = AtomicInteger(0)
         val lastMetadataBatchKeys = mutableListOf<Set<String>>()
 
@@ -128,7 +126,7 @@ class SyncServiceTest {
             renewals.values.filter { it.msisdn == msisdn }.sortedByDescending { it.eventDatetime }
         }
 
-        override fun setLastSync(msisdn: String, value: String) = synchronized(this) {
+        fun setLastSync(msisdn: String, value: String) = synchronized(this) {
             metadata["last_sync_at:$msisdn"] = value
             Unit
         }
@@ -141,8 +139,7 @@ class SyncServiceTest {
             metadata[key].orEmpty()
         }
 
-        override fun setMetadata(key: String, value: String) = synchronized(this) {
-            setMetadataCalls.incrementAndGet()
+        fun setMetadata(key: String, value: String) = synchronized(this) {
             metadata[key] = value
             Unit
         }
@@ -153,8 +150,7 @@ class SyncServiceTest {
             metadata.putAll(entries)
         }
 
-        override fun countMovements(msisdn: String): Long = synchronized(this) {
-            countMovementsCalls.incrementAndGet()
+        fun countMovements(msisdn: String): Long = synchronized(this) {
             movements.values.count { it.msisdn == msisdn }.toLong()
         }
 
@@ -365,10 +361,8 @@ class SyncServiceTest {
         val paths = sessAndPaths.second
         assertTrue("Expected no PROF17 request, got $paths", paths.none { it.contains("PROF17") })
         assertTrue("Expected no PROF18 request, got $paths", paths.none { it.contains("PROF18") })
-        assertEquals(0, storage.countMovementsCalls.get())
         assertEquals(1, storage.hasMovementsCalls.get())
         assertEquals(1, storage.setMetadataBatchCalls.get())
-        assertEquals(1, storage.setMetadataCalls.get()) // only the test fixture's setMetadata before sync
     }
 
     @Test
