@@ -108,11 +108,7 @@ object SummaryBuilder {
             if (!hideZeroDays || d.totalBytes > 0L) filtered.add(d)
         }
 
-        var maxGb = 0.0
-        for (d in days) {
-            val g = d.totalGb()
-            if (g > maxGb) maxGb = g
-        }
+        val maxGb = summary.peakDay?.totalGb() ?: 0.0
         val scaleMax = maxOf(maxGb, dailyBudgetGb, 1.0)
 
         when (sortMode) {

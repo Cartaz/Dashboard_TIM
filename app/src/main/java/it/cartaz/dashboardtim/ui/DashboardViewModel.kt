@@ -105,6 +105,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val today: LocalDate,
     )
 
+    private data class CachedFormattedRows(
+        val summary: PeriodSummary,
+        val today: LocalDate,
+        val entries: List<FormattedRowEntry>,
+    )
+
+    private data class FormattedRowEntry(
+        val day: LocalDate,
+        val totalBytes: Long,
+        val item: DailyRowItem,
+    )
+
     private var syncJob: Job? = null
     private var refreshJob: Job? = null
     private var saveSettingsJob: Job? = null
@@ -112,6 +124,41 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private var toastSeq: Long = 0L
     private var lastLoadedSignature: LoadSignature? = null
     private var lastRefreshStartedDataVersion: Long = -1L
+    private var cachedFormattedRows: CachedFormattedRows? = null
+
+    private fun buildRowsCached(
+        summary: PeriodSummary,
+        today: LocalDate,
+        sortMode: SortMode,
+        hideZeroDays: Boolean,
+    ): List<DailyRowItem> {
+        val cached = cachedFormattedRows?.takeIf { it.summary === summary && it.today == today }
+            ?: run {
+                val baseItems = SummaryBuilder.buildDailyRowItems(summary, today, SortMode.DATE_ASC, false)
+                val days = summary.days
+                val entries = ArrayList<FormattedRowEntry>(baseItems.size)
+                for (i in baseItems.indices) {
+                    val d = days[i]
+                    entries.add(FormattedRowEntry(day = d.day, totalBytes = d.totalBytes, item = baseItems[i]))
+                }
+                CachedFormattedRows(summary, today, entries).also { cachedFormattedRows = it }
+            }
+        val filtered = ArrayList<FormattedRowEntry>(cached.entries.size)
+        for (e in cached.entries) {
+            if (!hideZeroDays || e.totalBytes > 0L) filtered.add(e)
+        }
+        when (sortMode) {
+            SortMode.DATE_ASC -> Unit // summary.days is already chronological ascending
+            SortMode.DATE_DESC -> filtered.reverse()
+            SortMode.USAGE_DESC -> filtered.sortWith { a, b ->
+                val cmp = b.totalBytes.compareTo(a.totalBytes)
+                if (cmp != 0) cmp else b.day.compareTo(a.day)
+            }
+        }
+        val out = ArrayList<DailyRowItem>(filtered.size)
+        for (e in filtered) out.add(e.item)
+        return out
+    }
 
     init {
         refreshFromStorage(updateWidgets = false)
@@ -201,6 +248,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 return@launch
             }
 
+            // Drop any previous summary's formatted-row cache so old 365d summaries aren't retained.
+            cachedFormattedRows = null
             // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
             _state.update { cur ->
                 cur.copy(
@@ -396,7 +445,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val cur = _state.value
         if (cur.sortMode == mode) return
         val today = LocalDate.now()
-        val rows = SummaryBuilder.buildDailyRowItems(cur.summary, today, mode, cur.hideZeroDays)
+        val rows = buildRowsCached(cur.summary, today, mode, cur.hideZeroDays)
         _state.update { it.copy(sortMode = mode, rows = rows) }
     }
 
@@ -404,7 +453,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val cur = _state.value
         val next = !cur.hideZeroDays
         val today = LocalDate.now()
-        val rows = SummaryBuilder.buildDailyRowItems(cur.summary, today, cur.sortMode, next)
+        val rows = buildRowsCached(cur.summary, today, cur.sortMode, next)
         _state.update { it.copy(hideZeroDays = next, rows = rows) }
     }
 
