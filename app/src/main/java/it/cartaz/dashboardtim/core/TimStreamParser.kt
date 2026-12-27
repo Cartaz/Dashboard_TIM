@@ -379,6 +379,7 @@ object TimStreamParser {
         r.advance() // '{'
         var dtStr = ""
         var volStr = ""
+        var volBytes = 0L
         var descStr = ""
         var amount = 0.0
 
@@ -397,6 +398,7 @@ object TimStreamParser {
                 r.bufEquals(kLen, "volume") -> {
                     val vLen = r.readTrimmedScalarToBuf()
                     volStr = accumulator.internVolumeFromBuf(r.charBuf, vLen)
+                    volBytes = accumulator.lastVolBytes
                 }
                 r.bufEquals(kLen, "desc") -> {
                     val dLen = r.readTrimmedScalarToBuf()
@@ -417,7 +419,7 @@ object TimStreamParser {
                 descStr.hashCode().toLong(),
         )
 
-        accumulator.addRaw(msisdn, dtStr, volStr, descStr, amount, sourceProfile)
+        accumulator.addRaw(msisdn, dtStr, volStr, volBytes, descStr, amount, sourceProfile)
         return itemHash
     }
 
@@ -593,7 +595,8 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
     private var lastDayStr: String = ""
     private var lastDescStr: String = ""
     private var lastVolStr: String = ""
-    private var lastVolBytes: Long = -1L
+    internal var lastVolBytes: Long = -1L
+        private set
     private val volTableKeys = arrayOfNulls<String>(VOL_TABLE_SIZE)
     private val volTableBytes = LongArray(VOL_TABLE_SIZE)
     private var volTableCount: Int = 0
@@ -604,34 +607,6 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
     private var sameSecStart: Int = 0
     private var firstByDt: HashMap<String, DataMovement>? = null
     private var collisionCounts: HashMap<Triple<String, String, String>, Int>? = null
-
-    fun internVolume(raw: String): String {
-        if (raw.isEmpty()) {
-            lastVolStr = "0 B"
-            lastVolBytes = 0L
-            return "0 B"
-        }
-        if (raw === lastVolStr || raw == lastVolStr) return lastVolStr
-        var slot = hashString(raw) and VOL_TABLE_MASK
-        while (true) {
-            val k = volTableKeys[slot] ?: break
-            if (k == raw) {
-                lastVolStr = k
-                lastVolBytes = volTableBytes[slot]
-                return k
-            }
-            slot = (slot + 1) and VOL_TABLE_MASK
-        }
-        val parsed = VolumeParser.parseVolumeToBytes(raw) ?: -1L
-        if (volTableCount < VOL_TABLE_MAX) {
-            volTableKeys[slot] = raw
-            volTableBytes[slot] = parsed
-            volTableCount++
-        }
-        lastVolStr = raw
-        lastVolBytes = parsed
-        return raw
-    }
 
     fun internVolumeFromBuf(buf: CharArray, len: Int): String {
         if (len == 0) {
@@ -662,12 +637,6 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         return s
     }
 
-    fun internDesc(raw: String): String {
-        if (raw == lastDescStr) return lastDescStr
-        lastDescStr = raw
-        return raw
-    }
-
     fun internDescFromBuf(buf: CharArray, len: Int): String {
         if (len == 0) return ""
         if (bufMatchesString(buf, len, lastDescStr)) return lastDescStr
@@ -688,38 +657,6 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         var h = 0
         for (i in 0 until len) h = h * 31 + buf[i].code
         return h xor (h ushr 16)
-    }
-
-    private fun hashString(s: String): Int {
-        var h = 0
-        for (i in 0 until s.length) h = h * 31 + s[i].code
-        return h xor (h ushr 16)
-    }
-
-    /** Returns parsed volume bytes (>= 0L) or -1L if invalid, with zero Long boxing. */
-    private fun resolveVolumeBytesFast(normalizedVol: String): Long {
-        if (normalizedVol === lastVolStr) return lastVolBytes
-        if (normalizedVol == "0 B") return 0L
-        if (normalizedVol == lastVolStr) return lastVolBytes
-        var slot = hashString(normalizedVol) and VOL_TABLE_MASK
-        while (true) {
-            val k = volTableKeys[slot] ?: break
-            if (k === normalizedVol || k == normalizedVol) {
-                lastVolStr = k
-                lastVolBytes = volTableBytes[slot]
-                return lastVolBytes
-            }
-            slot = (slot + 1) and VOL_TABLE_MASK
-        }
-        val parsed = VolumeParser.parseVolumeToBytes(normalizedVol) ?: -1L
-        if (volTableCount < VOL_TABLE_MAX) {
-            volTableKeys[slot] = normalizedVol
-            volTableBytes[slot] = parsed
-            volTableCount++
-        }
-        lastVolStr = normalizedVol
-        lastVolBytes = parsed
-        return parsed
     }
 
     private companion object {
@@ -751,6 +688,7 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         msisdn: String,
         dtStr: String,
         volStr: String,
+        volumeBytes: Long,
         descStr: String,
         amount: Double,
         sourceProfile: String,
@@ -772,7 +710,6 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         }
 
         val normalizedVol = volStr.ifEmpty { "0 B" }
-        val volumeBytes = resolveVolumeBytesFast(normalizedVol)
         if (volumeBytes < 0L) {
             skipped++
             return
