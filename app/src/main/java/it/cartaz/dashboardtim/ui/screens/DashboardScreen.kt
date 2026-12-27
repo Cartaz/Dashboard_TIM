@@ -51,12 +51,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import it.cartaz.dashboardtim.core.AppMeta
+import it.cartaz.dashboardtim.R
 import it.cartaz.dashboardtim.core.ChartPoint
 import it.cartaz.dashboardtim.core.DailyRowItem
 import it.cartaz.dashboardtim.core.DateRanges
@@ -319,7 +320,7 @@ private fun HeaderCard(
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = AppMeta.DISPLAY_NAME,
+                        text = stringResource(R.string.app_name),
                         color = TimPalette.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,

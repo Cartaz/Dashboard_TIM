@@ -233,12 +233,12 @@ internal object FlatJson {
         fun skipValue(depth: Int): Boolean {
             if (depth > MAX_NESTING_DEPTH) return false
             skipWs()
-            return when (peek()) {
-                '"'.code -> readString() != null
-                't'.code -> consumeLiteral("true")
-                'f'.code -> consumeLiteral("false")
-                'n'.code -> consumeLiteral("null")
-                '-'.code, in '0'.code..'9'.code -> readNumber() != null
+            when (peek()) {
+                '"'.code -> return readString() != null
+                't'.code -> return consumeLiteral("true")
+                'f'.code -> return consumeLiteral("false")
+                'n'.code -> return consumeLiteral("null")
+                '-'.code, in '0'.code..'9'.code -> return readNumber() != null
                 '{'.code -> {
                     pos++
                     skipWs()
@@ -262,8 +262,6 @@ internal object FlatJson {
                             else -> return false
                         }
                     }
-                    @Suppress("UNREACHABLE_CODE")
-                    false
                 }
                 '['.code -> {
                     pos++
@@ -284,10 +282,8 @@ internal object FlatJson {
                             else -> return false
                         }
                     }
-                    @Suppress("UNREACHABLE_CODE")
-                    false
                 }
-                else -> false
+                else -> return false
             }
         }
     }

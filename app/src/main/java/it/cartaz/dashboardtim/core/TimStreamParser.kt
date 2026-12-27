@@ -314,7 +314,6 @@ object TimStreamParser {
         var rawCount = 0
         var fpA = 0L
         var fpB = 0L
-        var readDetailsBeforeCategory = false
 
         while (true) {
             r.skipWs()
@@ -330,7 +329,6 @@ object TimStreamParser {
                     if (reqCategory != null && reqCategory != "DATI") {
                         r.skipValue()
                     } else {
-                        if (reqCategory == null) readDetailsBeforeCategory = true
                         r.skipWs()
                         if (r.peek() == '['.code) {
                             r.advance()
@@ -363,7 +361,7 @@ object TimStreamParser {
         }
 
         // If `movementsDetails` appeared before `reqCategory` and category wasn't DATI, roll back
-        if (readDetailsBeforeCategory && reqCategory != "DATI") {
+        if (rawCount > 0 && reqCategory != "DATI") {
             accumulator.rollbackTo(startIndex, startSkipped)
             return GroupStats(0, 0L, 0L)
         }
@@ -1160,15 +1158,15 @@ internal class JsonStreamReader(private val input: InputStream) {
         skipWs()
         return when (peek()) {
             'n'.code -> {
-                readBareToken()
+                readBareTokenToBuf()
                 false
             }
             't'.code -> {
-                readBareToken()
+                readBareTokenToBuf()
                 true
             }
             'f'.code -> {
-                readBareToken()
+                readBareTokenToBuf()
                 false
             }
             '"'.code -> readString().isNotEmpty()

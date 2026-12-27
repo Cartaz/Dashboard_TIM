@@ -1,9 +1,5 @@
 package it.cartaz.dashboardtim.core
 
-object AppMeta {
-    const val DISPLAY_NAME = "Dashboard TIM"
-}
-
 object TimDefaults {
     const val API_BASE_URL = "https://api.tim.it"
     const val MYTIM_TRAFFIC_URL = "https://mytim.tim.it/it/estratto-conto.html#/traffico"

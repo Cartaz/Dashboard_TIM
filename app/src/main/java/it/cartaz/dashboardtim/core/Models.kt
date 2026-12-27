@@ -301,7 +301,7 @@ data class SavedSession(
     /** Epoch seconds when [refreshToken] expires; 0 = unknown. */
     val refreshExpiresAt: Long = 0L,
 ) {
-    fun hasToken(): Boolean = authToken.trim().isNotEmpty()
+    fun hasToken(): Boolean = authToken.isNotBlank()
 
     fun hasRefreshToken(nowEpochSec: Long): Boolean =
         refreshToken.isNotBlank() && (refreshExpiresAt == 0L || refreshExpiresAt > nowEpochSec + 30)
