@@ -626,13 +626,12 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun hasMovements(msisdn: String): Boolean = withReadDb { hasMovementsLocked(readableDb(), msisdn) }
-
-    private fun hasMovementsLocked(db: SQLiteDatabase, msisdn: String): Boolean =
-        db.rawQuery(
+    override fun hasMovements(msisdn: String): Boolean = withReadDb {
+        readableDb().rawQuery(
             "SELECT 1 FROM daily_usage_summary WHERE msisdn = ? LIMIT 1",
             arrayOf(msisdn),
         ).use { it.moveToFirst() }
+    }
 
     private fun queryDailyUsageMapLocked(
         db: SQLiteDatabase,
@@ -849,7 +848,7 @@ class UsageStorage(context: Context) : StorageRepository {
         ).use { cursor ->
             if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
         }
-        val hasData = maxDateRaw != null || hasMovementsLocked(db, msisdn)
+        val hasData = maxDateRaw != null
         val maxDate = maxDateRaw?.let(DateRanges::parseIsoDate)
         val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, maxDate)
         val byDate = if (maxDateRaw != null) {

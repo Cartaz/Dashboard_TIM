@@ -11,6 +11,7 @@ import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SyncResult
 import it.cartaz.dashboardtim.core.TimDefaults
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -18,7 +19,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
@@ -368,23 +368,21 @@ object SyncService {
                     return fetchDefaultLine(lines)
                 }
                 saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
-                return supervisorScope {
-                    commitDownloadedData(
-                        storage = storage,
-                        msisdn = speculativeMsisdn,
-                        lineReplaced = false,
-                        profiles = specProfiles,
-                        profileJobs = mutableMapOf("PROF16" to async { Result.success(prof16) }),
-                        renewalProfiles = emptyList(),
-                        renewalJobs = mutableMapOf(),
-                        fatalError = AtomicReference(null),
-                        now = now,
-                        todayIso = todayIso,
-                        accountMetadataRefreshed = false,
-                        onCancelOthers = { coroutineContext.cancelChildren() },
-                        onProgress = onProgress,
-                    )
-                }
+                return commitDownloadedData(
+                    storage = storage,
+                    msisdn = speculativeMsisdn,
+                    lineReplaced = false,
+                    profiles = specProfiles,
+                    profileJobs = mutableMapOf("PROF16" to CompletableDeferred(Result.success(prof16))),
+                    renewalProfiles = emptyList(),
+                    renewalJobs = mutableMapOf(),
+                    fatalError = AtomicReference(null),
+                    now = now,
+                    todayIso = todayIso,
+                    accountMetadataRefreshed = false,
+                    onCancelOthers = {},
+                    onProgress = onProgress,
+                )
             }
 
             return supervisorScope {
@@ -534,7 +532,6 @@ object SyncService {
                         renewalsSucceeded = false
                         continue
                     }
-                    if (err is CancellationException) throw err
                     onCancelOthers()
                     throw err
                 }
