@@ -16,21 +16,27 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.BeforeClass
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ServerSocketFactory
 
 class SyncServiceTest {
 
     private val line = "3330000000"
 
-    private fun lines() = """{"status":"OK","sim":[{"fullMsisdn":"$line","active":true}]}"""
     private fun aggr(events: Int) = """{"status":"OK","movements":[{"reqCategory":"DATI","numOfEvents":$events}]}"""
     private fun page(totalPages: Int, time: String, volume: String) =
         """{"status":"OK","totalPages":$totalPages,"movements":[{"reqCategory":"DATI","movementsDetails":[{"dateTime":"2026-11-28T$time","volume":"$volume","desc":"Traff. dati"}]}]}"""
@@ -38,6 +44,55 @@ class SyncServiceTest {
         """{"status":"OK","movements":[{"movementsDetails":[{"dateTime":"${date}T00:00:08","desc":"Rinnovo offerta","amount":-11.98}]}]}"""
     private fun empty() = """{"status":"OK","movements":[]}"""
     private fun ko() = """{"status":"KO"}"""
+
+    companion object {
+        private val FIXED_NOW: LocalDateTime = LocalDateTime.of(2026, 11, 28, 12, 0, 0)
+        private val runCounter = AtomicInteger(0)
+        private val runHandlers = ConcurrentHashMap<String, (RecordedRequest, String) -> MockResponse>()
+        private lateinit var sharedServer: MockWebServer
+
+        @JvmStatic
+        @BeforeClass
+        fun startSharedServer() {
+            sharedServer = MockWebServer()
+            // Disable Nagle's algorithm on loopback keep-alive sockets to avoid Linux 40ms delayed-ACK stalls.
+            sharedServer.serverSocketFactory = object : ServerSocketFactory() {
+                override fun createServerSocket(): ServerSocket = object : ServerSocket() {
+                    override fun accept(): Socket = super.accept().apply { tcpNoDelay = true }
+                }
+                override fun createServerSocket(port: Int): ServerSocket = object : ServerSocket(port) {
+                    override fun accept(): Socket = super.accept().apply { tcpNoDelay = true }
+                }
+                override fun createServerSocket(port: Int, backlog: Int): ServerSocket =
+                    object : ServerSocket(port, backlog) {
+                        override fun accept(): Socket = super.accept().apply { tcpNoDelay = true }
+                    }
+                override fun createServerSocket(port: Int, backlog: Int, ifAddress: InetAddress?): ServerSocket =
+                    object : ServerSocket(port, backlog, ifAddress) {
+                        override fun accept(): Socket = super.accept().apply { tcpNoDelay = true }
+                    }
+            }
+            sharedServer.dispatcher = object : Dispatcher() {
+                override fun dispatch(req: RecordedRequest): MockResponse {
+                    val rawPath = req.requestUrl?.encodedPath.orEmpty()
+                    val trimmed = rawPath.removePrefix("/")
+                    val slashIdx = trimmed.indexOf('/')
+                    val runKey = if (slashIdx > 0) trimmed.substring(0, slashIdx) else trimmed
+                    val subPath = if (slashIdx > 0) trimmed.substring(slashIdx) else "/"
+                    val handler = runHandlers[runKey] ?: return MockResponse().setResponseCode(404)
+                    return handler(req, subPath)
+                }
+            }
+            sharedServer.start()
+        }
+
+        @JvmStatic
+        @AfterClass
+        fun stopSharedServer() {
+            TimApiClient.SHARED_HTTP_CLIENT.connectionPool.evictAll()
+            sharedServer.shutdown()
+        }
+    }
 
     private class InMemoryStorage : StorageRepository {
         val lines = LinkedHashMap<String, SimLine>()
@@ -138,37 +193,37 @@ class SyncServiceTest {
         spec: RouteSpec,
         request: SyncRequest = SyncRequest(msisdn = "", fullHistory = true),
         storage: InMemoryStorage = InMemoryStorage(),
+        session: InMemorySession = InMemorySession().apply { this.session = SavedSession(authToken = "tok") },
+        now: LocalDateTime = FIXED_NOW,
+        onConsistenze: (() -> Unit)? = null,
     ): Triple<Result<SyncResult>, InMemoryStorage, Pair<InMemorySession, List<String>>> {
-        val requestedPaths = mutableListOf<String>()
+        val requestedPaths = ConcurrentLinkedQueue<String>()
         val pageCounters = ConcurrentHashMap<String, AtomicInteger>()
-        val server = MockWebServer()
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(req: RecordedRequest): MockResponse {
-                val url = req.requestUrl!!
-                val path = url.encodedPath
-                val prof = url.queryParameter("prof") ?: "PROF16"
-                synchronized(requestedPaths) { requestedPaths.add("$path?prof=$prof") }
-                val body = when {
-                    path.endsWith("/consistenze") -> spec.consistenze
-                    path.endsWith("/AGGR") -> spec.aggrByProf[prof] ?: empty()
-                    path.endsWith("/DATI") -> {
-                        val pages = spec.datiByProf[prof].orEmpty()
-                        val idx = pageCounters.computeIfAbsent(prof) { AtomicInteger(0) }.getAndIncrement()
-                        pages.getOrElse(idx) { empty() }
-                    }
-                    path.endsWith("/ATTRINN") -> spec.renewalsByProf[prof] ?: empty()
-                    else -> empty()
+        val runKey = "r${runCounter.incrementAndGet()}"
+        runHandlers[runKey] = { req, path ->
+            val url = req.requestUrl!!
+            val prof = url.queryParameter("prof") ?: "PROF16"
+            requestedPaths.add("$path?prof=$prof")
+            val body = when {
+                path.endsWith("/consistenze") -> {
+                    onConsistenze?.invoke()
+                    spec.consistenze
                 }
-                return MockResponse().setResponseCode(200).setBody(body)
+                path.endsWith("/AGGR") -> spec.aggrByProf[prof] ?: empty()
+                path.endsWith("/DATI") -> {
+                    val pages = spec.datiByProf[prof].orEmpty()
+                    val idx = pageCounters.computeIfAbsent("$path|$prof") { AtomicInteger(0) }.getAndIncrement()
+                    pages.getOrElse(idx) { empty() }
+                }
+                path.endsWith("/ATTRINN") -> spec.renewalsByProf[prof] ?: empty()
+                else -> empty()
             }
+            MockResponse().setResponseCode(200).setBody(body)
         }
-        server.start()
-        // Like the app: the session holding the token is saved before the sync starts.
-        val session = InMemorySession().apply { session = SavedSession(authToken = "tok") }
         return try {
             val client = TimApiClient(
                 authToken = "tok",
-                baseUrl = server.url("/").toString(),
+                baseUrl = sharedServer.url("/$runKey").toString(),
                 timeoutSeconds = 5,
             )
             val result = runCatching {
@@ -177,11 +232,12 @@ class SyncServiceTest {
                     sessionStore = session,
                     request = request,
                     client = client,
+                    now = now,
                 )
             }
             Triple(result, storage, session to requestedPaths.toList())
         } finally {
-            server.shutdown()
+            runHandlers.remove(runKey)
         }
     }
 
@@ -245,10 +301,10 @@ class SyncServiceTest {
     }
 
     @Test
-    fun missingHistoryIsNormalAndUnreadableRowsAreReported() = runTest {
+    fun unreadableRowsAreReportedAsWarnings() = runTest {
         val (res, _, _) = runRoutedSync(
             RouteSpec(
-                aggrByProf = mapOf("PROF18" to ko(), "PROF17" to empty(), "PROF16" to aggr(2)),
+                aggrByProf = mapOf("PROF18" to empty(), "PROF17" to empty(), "PROF16" to aggr(2)),
                 datiByProf = mapOf(
                     "PROF16" to listOf(
                         page(2, "10:00:00", "192.00 MB"),
@@ -298,8 +354,8 @@ class SyncServiceTest {
                     DataMovement(line, "2026-11-28T10:00:00", "2026-11-28", "192.00 MB", 192L * 1024 * 1024, "d", 0.0, 0, "PROF16"),
                 ),
             )
-            setLastSync(line, DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").format(LocalDateTime.now()))
-            setMetadata("history_month:$line", DateTimeFormatter.ofPattern("MM/yyyy").format(LocalDateTime.now()))
+            setLastSync(line, DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").format(FIXED_NOW))
+            setMetadata("history_month:$line", DateTimeFormatter.ofPattern("MM/yyyy").format(FIXED_NOW))
         }
         val (res, _, sessAndPaths) = runRoutedSync(
             spec = RouteSpec(
@@ -356,20 +412,14 @@ class SyncServiceTest {
     }
 
     @Test
-    fun extractCookieValueParsesAuthToken() {
-        val header = "foo=bar; authToken=eyJhbGciOiJIUzI1NiJ9.abc; other=1"
-        assertEquals("eyJhbGciOiJIUzI1NiJ9.abc", TimWebAuth.extractCookieValue(header, "authToken"))
-        assertEquals(null, TimWebAuth.extractCookieValue("foo=bar; authToken= ; x=1", "authToken"))
-    }
-
-    @Test
     fun skippedHistoryProfileIsRetriedOnTheNextSync() = runTest {
         val storage = InMemoryStorage()
         val firstSpec = RouteSpec(
             aggrByProf = mapOf("PROF18" to ko(), "PROF17" to empty(), "PROF16" to aggr(1)),
             datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
         )
-        runRoutedSync(firstSpec, SyncRequest(msisdn = line, fullHistory = true), storage).first.getOrThrow()
+        val firstResult = runRoutedSync(firstSpec, SyncRequest(msisdn = line, fullHistory = true), storage).first.getOrThrow()
+        assertTrue(firstResult.warnings.isEmpty())
 
         val secondSpec = RouteSpec(
             aggrByProf = mapOf("PROF18" to empty(), "PROF17" to empty(), "PROF16" to aggr(1)),

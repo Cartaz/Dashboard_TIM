@@ -163,8 +163,23 @@ object SyncService {
         request: SyncRequest,
         client: TimApiClient,
         onProgress: (String) -> Unit = {},
+    ): SyncResult = syncWithClient(
+        storage = storage,
+        sessionStore = sessionStore,
+        request = request,
+        client = client,
+        now = LocalDateTime.now(),
+        onProgress = onProgress,
+    )
+
+    internal suspend fun syncWithClient(
+        storage: StorageRepository,
+        sessionStore: SessionRepository,
+        request: SyncRequest,
+        client: TimApiClient,
+        now: LocalDateTime,
+        onProgress: (String) -> Unit = {},
     ): SyncResult {
-        val now = LocalDateTime.now()
         val todayIso = DateRanges.formatDateIso(now.toLocalDate())
         val thisMonth = now.format(MONTH_YEAR_FMT)
 
@@ -227,6 +242,7 @@ object SyncService {
                         profileJobs = profileJobs,
                         renewalProfiles = specRenewalProfiles,
                         renewalJobs = renewalJobs,
+                        now = now,
                         onCancelOthers = { coroutineContext.cancelChildren() },
                         onProgress = onProgress,
                     )
@@ -237,7 +253,7 @@ object SyncService {
                 val msisdn = defaultLine.msisdn
                 saveSessionNow(sessionStore, client.authToken, msisdn, now)
                 val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
-                fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, todayIso, shortcut, onProgress)
+                fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, now, todayIso, shortcut, onProgress)
             }
         }
 
@@ -251,7 +267,7 @@ object SyncService {
         val msisdn = defaultLine.msisdn
         saveSessionNow(sessionStore, client.authToken, msisdn, now)
         val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
-        return fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, todayIso, shortcut, onProgress)
+        return fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, now, todayIso, shortcut, onProgress)
     }
 
     private suspend fun fetchAndCommit(
@@ -261,6 +277,7 @@ object SyncService {
         lineReplaced: Boolean,
         profiles: List<String>,
         renewalProfiles: List<String>,
+        now: LocalDateTime,
         todayIso: String,
         allowShortcut: Boolean,
         onProgress: (String) -> Unit,
@@ -290,6 +307,7 @@ object SyncService {
             profileJobs = profileJobs,
             renewalProfiles = renewalProfiles,
             renewalJobs = renewalJobs,
+            now = now,
             onCancelOthers = { coroutineContext.cancelChildren() },
             onProgress = onProgress,
         )
@@ -303,6 +321,7 @@ object SyncService {
         profileJobs: Map<String, Deferred<Result<DownloadedProfile>>>,
         renewalProfiles: List<String>,
         renewalJobs: Map<String, Deferred<Result<List<RenewalEvent>>>>,
+        now: LocalDateTime,
         onCancelOthers: () -> Unit,
         onProgress: (String) -> Unit,
     ): SyncResult {
@@ -367,7 +386,6 @@ object SyncService {
         if (savedProf16Sig != null) {
             storage.setMetadata("prof16_sig:$msisdn", savedProf16Sig)
         }
-        val now = LocalDateTime.now()
         if (!historySkipped && profiles.containsAll(listOf("PROF17", "PROF18"))) {
             storage.setMetadata(historyKey(msisdn), now.format(MONTH_YEAR_FMT))
         }
