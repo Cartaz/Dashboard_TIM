@@ -123,7 +123,7 @@ object DateRanges {
         return runCatching { LocalDate.parse(text.substring(s, e)) }.getOrNull()
     }
 
-    private fun parse4(s: String, off: Int): Int {
+    internal fun parse4(s: String, off: Int): Int {
         val d0 = s[off] - '0'
         val d1 = s[off + 1] - '0'
         val d2 = s[off + 2] - '0'
@@ -132,7 +132,7 @@ object DateRanges {
         return d0 * 1000 + d1 * 100 + d2 * 10 + d3
     }
 
-    private fun parse2(s: String, off: Int): Int {
+    internal fun parse2(s: String, off: Int): Int {
         val d0 = s[off] - '0'
         val d1 = s[off + 1] - '0'
         if ((d0 or d1) < 0 || d0 > 9 || d1 > 9) return -1

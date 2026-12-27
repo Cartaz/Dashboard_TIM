@@ -490,7 +490,7 @@ object TimStreamParser {
                                                         when (ik) {
                                                             "dateTime" -> dt = r.readScalarAsStringOrNull().orEmpty().trim()
                                                             "desc" -> desc = r.readScalarAsStringOrNull().orEmpty().trim()
-                                                            "amount" -> amount = r.readDoubleOrZero()
+                                                            "amount" -> amount = r.readDoubleOrZeroFast()
                                                             else -> r.skipValue()
                                                         }
                                                         r.skipWs()
@@ -540,9 +540,9 @@ object TimStreamParser {
     /** Zero-allocation YYYY-MM-DD validator matching LocalDate.of calendar rules. */
     fun isValidIsoDateAscii(s: String): Boolean {
         if (s.length != 10 || s[4] != '-' || s[7] != '-') return false
-        val y = parseDigits4(s, 0)
-        val m = parseDigits2(s, 5)
-        val d = parseDigits2(s, 8)
+        val y = DateRanges.parse4(s, 0)
+        val m = DateRanges.parse2(s, 5)
+        val d = DateRanges.parse2(s, 8)
         if (y < 0 || m !in 1..12 || d < 1) return false
         val maxDay = when (m) {
             1, 3, 5, 7, 8, 10, 12 -> 31
@@ -551,23 +551,6 @@ object TimStreamParser {
             else -> return false
         }
         return d <= maxDay
-    }
-
-    private fun parseDigits4(s: String, off: Int): Int {
-        var v = 0
-        for (i in off until off + 4) {
-            val d = s[i] - '0'
-            if (d !in 0..9) return -1
-            v = v * 10 + d
-        }
-        return v
-    }
-
-    private fun parseDigits2(s: String, off: Int): Int {
-        val d0 = s[off] - '0'
-        val d1 = s[off + 1] - '0'
-        if (d0 !in 0..9 || d1 !in 0..9) return -1
-        return d0 * 10 + d1
     }
 
     private fun mix64(z0: Long): Long {
@@ -969,30 +952,7 @@ internal class JsonStreamReader(private val input: InputStream) {
         consume(':'.code)
     }
 
-    fun readString(): String {
-        skipWs()
-        consume('"'.code)
-        var len = 0
-        while (true) {
-            // Fast ASCII scan directly inside the current byte buffer
-            while (pos < limit) {
-                val b = buf[pos++].toInt() and 0xFF
-                if (b == '"'.code) {
-                    return String(charBuf, 0, len)
-                }
-                if (b == '\\'.code) {
-                    len = appendChar(len, readEscape())
-                    continue
-                }
-                if (b < 0x80) {
-                    len = appendChar(len, b.toChar())
-                } else {
-                    len = appendUtf8Multibyte(len, b)
-                }
-            }
-            if (!fill()) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
-        }
-    }
+    fun readString(): String = String(charBuf, 0, readStringToBuf())
 
     private fun appendChar(len: Int, ch: Char): Int {
         if (len == charBuf.size) {
@@ -1056,20 +1016,7 @@ internal class JsonStreamReader(private val input: InputStream) {
         return len
     }
 
-    private fun readBareToken(): String {
-        var len = 0
-        while (true) {
-            val b = peek()
-            if (b < 0 || b == ','.code || b == '}'.code || b == ']'.code ||
-                b == ' '.code || b == '\n'.code || b == '\r'.code || b == '\t'.code
-            ) {
-                break
-            }
-            advance()
-            len = appendChar(len, b.toChar())
-        }
-        return String(charBuf, 0, len)
-    }
+    private fun readBareToken(): String = String(charBuf, 0, readBareTokenToBuf())
 
     fun readScalarAsStringOrNull(): String? {
         skipWs()
@@ -1085,12 +1032,6 @@ internal class JsonStreamReader(private val input: InputStream) {
             }
             else -> readBareToken().ifEmpty { null }
         }
-    }
-
-    fun readDoubleOrZero(): Double {
-        val raw = readScalarAsStringOrNull()?.trim() ?: return 0.0
-        if (raw == "0" || raw == "0.0" || raw == "0.00") return 0.0
-        return raw.toDoubleOrNull() ?: 0.0
     }
 
     fun readTruthy(): Boolean {
@@ -1121,36 +1062,26 @@ internal class JsonStreamReader(private val input: InputStream) {
         skipWs()
         when (peek()) {
             '"'.code -> skipString()
-            '{'.code -> {
-                advance()
-                var depth = 1
-                while (depth > 0) {
-                    val b = advance()
-                    if (b < 0) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
-                    when (b) {
-                        '"'.code -> skipStringAfterOpenQuote()
-                        '{'.code -> depth++
-                        '}'.code -> depth--
-                    }
-                }
-            }
-            '['.code -> {
-                advance()
-                var depth = 1
-                while (depth > 0) {
-                    val b = advance()
-                    if (b < 0) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
-                    when (b) {
-                        '"'.code -> skipStringAfterOpenQuote()
-                        '['.code -> depth++
-                        ']'.code -> depth--
-                    }
-                }
-            }
+            '{'.code -> skipBalanced('{'.code, '}'.code)
+            '['.code -> skipBalanced('['.code, ']'.code)
             // A value was expected: EOF or a stray delimiter means a truncated or malformed body.
             // Without this the callers' array/object loops would spin forever on EOF.
-            else -> if (readBareToken().isEmpty()) {
+            else -> if (readBareTokenToBuf() == 0) {
                 throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
+            }
+        }
+    }
+
+    private fun skipBalanced(open: Int, close: Int) {
+        advance()
+        var depth = 1
+        while (depth > 0) {
+            val b = advance()
+            if (b < 0) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
+            when (b) {
+                '"'.code -> skipStringAfterOpenQuote()
+                open -> depth++
+                close -> depth--
             }
         }
     }
