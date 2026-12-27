@@ -29,51 +29,27 @@ class UsageStorageHashTest {
         sourceProfile = prof,
     )
 
+    private fun hashPair(m: DataMovement): Pair<Long, Long> {
+        val out = LongArray(2)
+        UsageStorage.hashMovementPair(
+            m.msisdn, m.eventDatetime, m.eventDate, m.volumeRaw,
+            m.volumeBytes, m.description, m.amount, m.occurrenceIndex, m.sourceProfile, out,
+        )
+        return out[0] to out[1]
+    }
+
     @Test
     fun canonicalizesNegativeZeroToPositiveZero() {
-        val pos = mov(amount = 0.0)
-        val neg = mov(amount = -0.0)
-        assertEquals(
-            UsageStorage.hashMovementA(
-                pos.msisdn, pos.eventDatetime, pos.eventDate, pos.volumeRaw,
-                pos.volumeBytes, pos.description, pos.amount, pos.occurrenceIndex, pos.sourceProfile,
-            ),
-            UsageStorage.hashMovementA(
-                neg.msisdn, neg.eventDatetime, neg.eventDate, neg.volumeRaw,
-                neg.volumeBytes, neg.description, neg.amount, neg.occurrenceIndex, neg.sourceProfile,
-            ),
-        )
-        assertEquals(
-            UsageStorage.hashMovementB(
-                pos.msisdn, pos.eventDatetime, pos.eventDate, pos.volumeRaw,
-                pos.volumeBytes, pos.description, pos.amount, pos.occurrenceIndex, pos.sourceProfile,
-            ),
-            UsageStorage.hashMovementB(
-                neg.msisdn, neg.eventDatetime, neg.eventDate, neg.volumeRaw,
-                neg.volumeBytes, neg.description, neg.amount, neg.occurrenceIndex, neg.sourceProfile,
-            ),
-        )
+        assertEquals(hashPair(mov(amount = 0.0)), hashPair(mov(amount = -0.0)))
     }
 
     @Test
     fun distinguishesFieldBoundaryShiftsAndProfileChanges() {
-        val a = mov(volRaw = "192 MB", desc = "foo")
-        val b = mov(volRaw = "192 MBf", desc = "oo")
-        val c = mov(prof = "PROF17")
-        val hA1 = UsageStorage.hashMovementA(
-            a.msisdn, a.eventDatetime, a.eventDate, a.volumeRaw,
-            a.volumeBytes, a.description, a.amount, a.occurrenceIndex, a.sourceProfile,
-        )
-        val hB1 = UsageStorage.hashMovementA(
-            b.msisdn, b.eventDatetime, b.eventDate, b.volumeRaw,
-            b.volumeBytes, b.description, b.amount, b.occurrenceIndex, b.sourceProfile,
-        )
-        val hC1 = UsageStorage.hashMovementA(
-            c.msisdn, c.eventDatetime, c.eventDate, c.volumeRaw,
-            c.volumeBytes, c.description, c.amount, c.occurrenceIndex, c.sourceProfile,
-        )
-        assertNotEquals(hA1, hB1)
-        assertNotEquals(hA1, hC1)
+        val a = hashPair(mov(volRaw = "192 MB", desc = "foo"))
+        val b = hashPair(mov(volRaw = "192 MBf", desc = "oo"))
+        val c = hashPair(mov(prof = "PROF17"))
+        assertNotEquals(a, b)
+        assertNotEquals(a, c)
     }
 
     @Test
@@ -84,14 +60,9 @@ class UsageStorageHashTest {
             var a = 0L
             var b = 0L
             for (m in list) {
-                a += UsageStorage.hashMovementA(
-                    m.msisdn, m.eventDatetime, m.eventDate, m.volumeRaw,
-                    m.volumeBytes, m.description, m.amount, m.occurrenceIndex, m.sourceProfile,
-                )
-                b += UsageStorage.hashMovementB(
-                    m.msisdn, m.eventDatetime, m.eventDate, m.volumeRaw,
-                    m.volumeBytes, m.description, m.amount, m.occurrenceIndex, m.sourceProfile,
-                )
+                val (ha, hb) = hashPair(m)
+                a += ha
+                b += hb
             }
             return a to b
         }

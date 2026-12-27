@@ -1077,20 +1077,6 @@ class UsageStorage(context: Context) : StorageRepository {
             mixStringDual(out[0], out[1], sourceProfile, out)
         }
 
-        internal fun hashMovementA(
-            msisdn: String, eventDatetime: String, eventDate: String, volumeRaw: String,
-            volumeBytes: Long, description: String, amount: Double, occurrenceIndex: Int, sourceProfile: String,
-        ): Long = LongArray(2).also {
-            hashMovementPair(msisdn, eventDatetime, eventDate, volumeRaw, volumeBytes, description, amount, occurrenceIndex, sourceProfile, it)
-        }[0]
-
-        internal fun hashMovementB(
-            msisdn: String, eventDatetime: String, eventDate: String, volumeRaw: String,
-            volumeBytes: Long, description: String, amount: Double, occurrenceIndex: Int, sourceProfile: String,
-        ): Long = LongArray(2).also {
-            hashMovementPair(msisdn, eventDatetime, eventDate, volumeRaw, volumeBytes, description, amount, occurrenceIndex, sourceProfile, it)
-        }[1]
-
         private data class MovementPk(
             val msisdn: String,
             val eventDatetime: String,
