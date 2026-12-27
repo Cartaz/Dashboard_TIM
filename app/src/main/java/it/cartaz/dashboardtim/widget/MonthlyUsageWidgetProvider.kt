@@ -35,6 +35,17 @@ import java.time.ZoneId
  */
 class MonthlyUsageWidgetProvider : AppWidgetProvider() {
 
+    private fun launchAsync(block: () -> Unit) {
+        val pending = goAsync()
+        widgetScope.launch {
+            try {
+                block()
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
@@ -46,30 +57,14 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 } else {
                     app.widgetStatusStore.markSyncError("Nessuna connessione")
                 }
-                val pending = goAsync()
-                widgetScope.launch {
-                    try {
-                        refreshAllBlocking(app, force = true)
-                    } finally {
-                        pending.finish()
-                    }
-                }
+                launchAsync { refreshAllBlocking(app, force = true) }
             }
 
             ACTION_DAY_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_BOOT_COMPLETED,
             Intent.ACTION_MY_PACKAGE_REPLACED,
-            -> {
-                val pending = goAsync()
-                widgetScope.launch {
-                    try {
-                        refreshAllBlocking(context.applicationContext, force = true)
-                    } finally {
-                        pending.finish()
-                    }
-                }
-            }
+            -> launchAsync { refreshAllBlocking(context.applicationContext, force = true) }
         }
     }
 
@@ -77,19 +72,11 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
-    ) {
-        val pending = goAsync()
-        widgetScope.launch {
-            try {
-                val snapshot = WidgetSnapshot.load(context)
-                for (id in appWidgetIds) {
-                    val options = appWidgetManager.getAppWidgetOptions(id)
-                    val views = buildResponsiveRemoteViews(context, snapshot, options)
-                    appWidgetManager.updateAppWidget(id, views)
-                }
-            } finally {
-                pending.finish()
-            }
+    ) = launchAsync {
+        val snapshot = WidgetSnapshot.load(context)
+        for (id in appWidgetIds) {
+            val options = appWidgetManager.getAppWidgetOptions(id)
+            appWidgetManager.updateAppWidget(id, buildResponsiveRemoteViews(context, snapshot, options))
         }
     }
 
@@ -98,17 +85,9 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetId: Int,
         newOptions: Bundle,
-    ) {
-        val pending = goAsync()
-        widgetScope.launch {
-            try {
-                val snapshot = WidgetSnapshot.load(context)
-                val views = buildResponsiveRemoteViews(context, snapshot, newOptions)
-                appWidgetManager.updateAppWidget(appWidgetId, views)
-            } finally {
-                pending.finish()
-            }
-        }
+    ) = launchAsync {
+        val snapshot = WidgetSnapshot.load(context)
+        appWidgetManager.updateAppWidget(appWidgetId, buildResponsiveRemoteViews(context, snapshot, newOptions))
     }
 
     companion object {
@@ -134,7 +113,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }
 
-        @Volatile private var lastSnapshotHash: Int = 0
+        private var lastSnapshotHash: Int = 0
 
         fun refreshAll(context: Context, force: Boolean = false) {
             val appContext = context.applicationContext
@@ -268,10 +247,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun formatCompactGb(value: Double): String {
-            val decimals = if (value >= 100.0) 1 else 2
-            return VolumeParser.formatGb(value, decimals).removeSuffix(" GB")
-        }
+        private fun adaptiveDecimals(value: Double): Int = if (value >= 100.0) 1 else 2
+
+        private fun formatCompactGb(value: Double): String =
+            StringBuilder(8).also { VolumeParser.appendFixedDecimal(it, value, adaptiveDecimals(value), ',') }.toString()
 
         private fun shortSyncStamp(lastSyncAt: String): String {
             // "28/11/2026 14:35" -> "28/11 14:35"
@@ -375,7 +354,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             if (snapshot.isOverLimit) {
                 views.setTextViewText(
                     R.id.widget_used_value,
-                    "+${VolumeParser.formatGb(snapshot.overLimitGb, if (snapshot.overLimitGb >= 100.0) 1 else 2)}",
+                    "+${VolumeParser.formatGb(snapshot.overLimitGb, adaptiveDecimals(snapshot.overLimitGb))}",
                 )
                 views.setTextColor(R.id.widget_used_value, COLOR_DANGER)
                 views.setTextViewText(
@@ -385,7 +364,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             } else {
                 views.setTextViewText(
                     R.id.widget_used_value,
-                    VolumeParser.formatGb(snapshot.remainingGb, if (snapshot.remainingGb >= 100.0) 1 else 2),
+                    VolumeParser.formatGb(snapshot.remainingGb, adaptiveDecimals(snapshot.remainingGb)),
                 )
                 views.setTextColor(
                     R.id.widget_used_value,
@@ -445,10 +424,8 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             context: Context,
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
-        ): RemoteViews {
-            val views = RemoteViews(context.packageName, R.layout.widget_monthly_medium)
-            bindMediumDetails(context, views, snapshot, gaugeBmp)
-            return views
+        ): RemoteViews = RemoteViews(context.packageName, R.layout.widget_monthly_medium).also {
+            bindMediumDetails(context, it, snapshot, gaugeBmp)
         }
 
         private fun buildLargeViews(
