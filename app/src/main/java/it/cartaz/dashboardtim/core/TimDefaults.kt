@@ -1,9 +1,7 @@
 package it.cartaz.dashboardtim.core
 
 object AppMeta {
-    const val NAME = "dashboard-tim"
     const val DISPLAY_NAME = "Dashboard TIM"
-    const val VERSION = "2.0.1"
 }
 
 object TimDefaults {
@@ -14,7 +12,6 @@ object TimDefaults {
 
     const val REQUEST_TIMEOUT_SECONDS = 30L
     const val CONNECT_TIMEOUT_SECONDS = 10L
-    const val LOGIN_TIMEOUT_SECONDS = 300L
     const val SILENT_REFRESH_TIMEOUT_SECONDS = 20L
 
     /**

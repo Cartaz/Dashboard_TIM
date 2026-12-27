@@ -95,11 +95,6 @@ data class PeriodSummary(
     fun overLimitGb(): Double = max(usedGb() - limitGb, 0.0)
     fun isOverLimit(): Boolean = usedGb() > limitGb
 
-    fun usagePercent(): Double {
-        if (limitGb <= 0.0) return 0.0
-        return (usedGb() / limitGb) * 100.0
-    }
-
     fun remainingPercent(): Double {
         if (limitGb <= 0.0) return 0.0
         return ((remainingGb() / limitGb) * 100.0).coerceIn(0.0, 100.0)
@@ -338,7 +333,6 @@ data class DailyRowItem(
     val isoDate: String,
     val dateLabel: String,
     val formattedVolume: String,
-    val blockCount: Long,
     val blocksLabel: String,
     val ratio: Float,
     val isToday: Boolean,
@@ -353,5 +347,4 @@ data class ChartPoint(
     val gb: Double,
     val blocks: Long,
     val isToday: Boolean,
-    val isPeak: Boolean,
 )

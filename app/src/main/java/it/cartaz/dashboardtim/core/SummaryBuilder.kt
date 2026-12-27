@@ -137,7 +137,6 @@ object SummaryBuilder {
                     isoDate = DateRanges.formatDateIso(item.day),
                     dateLabel = DateRanges.formatDateRowIt(item.day),
                     formattedVolume = VolumeParser.formatBytesHuman(item.totalBytes),
-                    blockCount = item.blockCount,
                     blocksLabel = blocksLabel,
                     ratio = ratio,
                     isToday = item.day == today,
@@ -151,7 +150,6 @@ object SummaryBuilder {
 
     /** Builds chart points in chronological order. */
     fun buildChartPoints(summary: PeriodSummary, today: LocalDate): List<ChartPoint> {
-        val peakDate = summary.peakDay?.day
         val out = ArrayList<ChartPoint>(summary.days.size)
         for (item in summary.days) {
             val gb = Math.rint(item.totalGb() * 1000.0) / 1000.0
@@ -163,7 +161,6 @@ object SummaryBuilder {
                     gb = gb,
                     blocks = item.blockCount,
                     isToday = item.day == today,
-                    isPeak = item.day == peakDate,
                 ),
             )
         }

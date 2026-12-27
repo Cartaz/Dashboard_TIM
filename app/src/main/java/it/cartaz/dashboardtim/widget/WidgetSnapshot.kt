@@ -10,7 +10,6 @@ import java.time.LocalDate
 
 data class WidgetSnapshot(
     val hasData: Boolean,
-    val msisdn: String,
     val cycleLabel: String,
     val remainingGb: Double,
     val overLimitGb: Double,
@@ -22,7 +21,6 @@ data class WidgetSnapshot(
     val projectedTotalGb: Double,
     val projectedOverLimit: Boolean,
     val idealDailyBudgetGb: Double,
-    val remainingDays: Int,
     val elapsedDays: Int,
     val phase: PeriodPhase,
     val lastSyncAt: String,
@@ -106,7 +104,6 @@ data class WidgetSnapshot(
 
             return WidgetSnapshot(
                 hasData = hasData,
-                msisdn = msisdn,
                 cycleLabel = cycleLabel,
                 remainingGb = summary.remainingGb(),
                 overLimitGb = summary.overLimitGb(),
@@ -118,7 +115,6 @@ data class WidgetSnapshot(
                 projectedTotalGb = summary.projectedTotalGb(),
                 projectedOverLimit = summary.elapsedDays > 0 && summary.projectedTotalGb() > summary.limitGb,
                 idealDailyBudgetGb = summary.idealDailyBudgetGb(),
-                remainingDays = summary.remainingDays,
                 elapsedDays = summary.elapsedDays,
                 phase = summary.phase,
                 lastSyncAt = lastSyncAt,
