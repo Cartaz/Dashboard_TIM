@@ -21,6 +21,7 @@ import it.cartaz.dashboardtim.MainActivity
 import it.cartaz.dashboardtim.R
 import it.cartaz.dashboardtim.core.PeriodPhase
 import it.cartaz.dashboardtim.core.VolumeParser
+import it.cartaz.dashboardtim.data.SyncService
 import it.cartaz.dashboardtim.sync.SyncScheduler
 import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlinx.coroutines.CoroutineScope
@@ -60,7 +61,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                     launchAsync { refreshAllBlocking(app, force = false) }
                     return
                 }
-                if (status.isSyncing) return
+                if (status.isSyncing || SyncService.isSyncInProgress()) return
                 if (isNetworkConnected(app)) {
                     status.isSyncing = true
                     SyncScheduler.enqueueImmediateWidgetSync(app)

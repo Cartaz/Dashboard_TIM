@@ -404,8 +404,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     syncStatusText = "Connessione a MyTIM…",
                 )
             }
-            widgetStatus.isSyncing = true
-            MonthlyUsageWidgetProvider.refreshAll(app)
 
             val request = SyncRequest(
                 msisdn = currentMsisdn,
@@ -473,8 +471,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 syncStatusText = "Accesso riuscito! Scarico i consumi…",
             )
         }
-        widgetStatus.isSyncing = true
-        MonthlyUsageWidgetProvider.refreshAll(app)
 
         launchSyncJob("Errore imprevisto.") {
             val savedOk = withContext(Dispatchers.IO + NonCancellable) {
@@ -581,9 +577,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun finishSyncCancelled() {
-        widgetStatus.isSyncing = false
+        val wasWidgetSyncing = widgetStatus.isSyncing
+        if (wasWidgetSyncing) widgetStatus.isSyncing = false
         _state.update { it.copy(syncing = false, syncStatusText = "") }
-        MonthlyUsageWidgetProvider.refreshAll(app)
+        if (wasWidgetSyncing) MonthlyUsageWidgetProvider.refreshAll(app)
         showToast("Sincronizzazione annullata", "Nessun errore.", isError = false)
     }
 

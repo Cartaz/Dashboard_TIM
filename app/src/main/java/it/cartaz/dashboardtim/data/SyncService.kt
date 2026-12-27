@@ -22,6 +22,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicInteger
 
 data class SyncRequest(
     /** Preferred line; empty or unknown falls back to the account's active line. */
@@ -39,6 +40,9 @@ sealed class SyncOutcome {
 object SyncService {
 
     private val RENEW_LOCK = Mutex()
+    private val activeSyncCount = AtomicInteger(0)
+
+    fun isSyncInProgress(): Boolean = activeSyncCount.get() > 0
 
     private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
     private val LAST_SYNC_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm")
@@ -57,6 +61,21 @@ object SyncService {
         sessionStore: SessionRepository,
         request: SyncRequest,
         onProgress: (String) -> Unit = {},
+    ): SyncOutcome {
+        activeSyncCount.incrementAndGet()
+        try {
+            return runAutoSyncInternal(context, storage, sessionStore, request, onProgress)
+        } finally {
+            activeSyncCount.decrementAndGet()
+        }
+    }
+
+    private suspend fun runAutoSyncInternal(
+        context: Context,
+        storage: StorageRepository,
+        sessionStore: SessionRepository,
+        request: SyncRequest,
+        onProgress: (String) -> Unit,
     ): SyncOutcome {
         suspend fun syncWith(token: String): SyncOutcome? = try {
             SyncOutcome.Success(syncWithClient(storage, sessionStore, request, TimApiClient(token), onProgress))
@@ -171,6 +190,22 @@ object SyncService {
         client: TimApiClient,
         now: LocalDateTime,
         onProgress: (String) -> Unit = {},
+    ): SyncResult {
+        activeSyncCount.incrementAndGet()
+        try {
+            return syncWithClientInternal(storage, sessionStore, request, client, now, onProgress)
+        } finally {
+            activeSyncCount.decrementAndGet()
+        }
+    }
+
+    private suspend fun syncWithClientInternal(
+        storage: StorageRepository,
+        sessionStore: SessionRepository,
+        request: SyncRequest,
+        client: TimApiClient,
+        now: LocalDateTime,
+        onProgress: (String) -> Unit,
     ): SyncResult {
         val todayIso = DateRanges.formatDateIso(now.toLocalDate())
         val thisMonth = now.format(MONTH_YEAR_FMT)

@@ -206,25 +206,44 @@ class SettingsStore internal constructor(private val settingsFile: File) {
  */
 class WidgetStatusStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val lock = Any()
 
     var isSyncing: Boolean
         get() = prefs.getBoolean(KEY_SYNCING, false)
-        set(value) { prefs.edit().putBoolean(KEY_SYNCING, value).apply() }
+        set(value) = synchronized(lock) {
+            if (prefs.getBoolean(KEY_SYNCING, false) == value) return
+            prefs.edit().putBoolean(KEY_SYNCING, value).apply()
+        }
 
     var needsLogin: Boolean
         get() = prefs.getBoolean(KEY_NEEDS_LOGIN, false)
-        set(value) { prefs.edit().putBoolean(KEY_NEEDS_LOGIN, value).apply() }
+        set(value) = synchronized(lock) {
+            if (prefs.getBoolean(KEY_NEEDS_LOGIN, false) == value) return
+            prefs.edit().putBoolean(KEY_NEEDS_LOGIN, value).apply()
+        }
 
     var lastError: String
         get() = prefs.getString(KEY_LAST_ERROR, "") ?: ""
-        set(value) { prefs.edit().putString(KEY_LAST_ERROR, value).apply() }
+        set(value) = synchronized(lock) {
+            if ((prefs.getString(KEY_LAST_ERROR, "") ?: "") == value) return
+            prefs.edit().putString(KEY_LAST_ERROR, value).apply()
+        }
 
     /** Last periodic sync interval persisted in WorkManager (`-1` = unknown/not yet synced). */
     var scheduledSyncInterval: Int
         get() = prefs.getInt(KEY_SCHEDULED_SYNC_INTERVAL, -1)
-        set(value) { prefs.edit().putInt(KEY_SCHEDULED_SYNC_INTERVAL, value).apply() }
+        set(value) = synchronized(lock) {
+            if (prefs.getInt(KEY_SCHEDULED_SYNC_INTERVAL, -1) == value) return
+            prefs.edit().putInt(KEY_SCHEDULED_SYNC_INTERVAL, value).apply()
+        }
 
-    fun markSyncSuccess() {
+    fun markSyncSuccess() = synchronized(lock) {
+        if (!prefs.getBoolean(KEY_SYNCING, false) &&
+            !prefs.getBoolean(KEY_NEEDS_LOGIN, false) &&
+            (prefs.getString(KEY_LAST_ERROR, "") ?: "").isEmpty()
+        ) {
+            return
+        }
         prefs.edit()
             .putBoolean(KEY_SYNCING, false)
             .putBoolean(KEY_NEEDS_LOGIN, false)
@@ -232,7 +251,13 @@ class WidgetStatusStore(context: Context) {
             .apply()
     }
 
-    fun markNeedsLogin() {
+    fun markNeedsLogin() = synchronized(lock) {
+        if (!prefs.getBoolean(KEY_SYNCING, false) &&
+            prefs.getBoolean(KEY_NEEDS_LOGIN, false) &&
+            (prefs.getString(KEY_LAST_ERROR, "") ?: "").isEmpty()
+        ) {
+            return
+        }
         prefs.edit()
             .putBoolean(KEY_SYNCING, false)
             .putBoolean(KEY_NEEDS_LOGIN, true)
@@ -240,7 +265,12 @@ class WidgetStatusStore(context: Context) {
             .apply()
     }
 
-    fun markSyncError(message: String) {
+    fun markSyncError(message: String) = synchronized(lock) {
+        if (!prefs.getBoolean(KEY_SYNCING, false) &&
+            (prefs.getString(KEY_LAST_ERROR, "") ?: "") == message
+        ) {
+            return
+        }
         prefs.edit()
             .putBoolean(KEY_SYNCING, false)
             .putString(KEY_LAST_ERROR, message)

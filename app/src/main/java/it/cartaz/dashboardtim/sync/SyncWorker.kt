@@ -55,11 +55,6 @@ class SyncWorker(
             }
         }
 
-        if (!widgetStatus.isSyncing) {
-            widgetStatus.isSyncing = true
-            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
-        }
-
         return try {
             val request = SyncRequest(
                 msisdn = msisdn,
@@ -98,8 +93,10 @@ class SyncWorker(
             }
         } catch (e: CancellationException) {
             // Stopped by WorkManager (constraints lost, work replaced): not a sync error.
-            widgetStatus.isSyncing = false
-            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            if (widgetStatus.isSyncing) {
+                widgetStatus.isSyncing = false
+                MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            }
             throw e
         } catch (e: Exception) {
             widgetStatus.markSyncError(e.message ?: "Errore sincronizzazione.")
