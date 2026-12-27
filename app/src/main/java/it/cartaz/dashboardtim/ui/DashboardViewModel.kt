@@ -12,6 +12,7 @@ import it.cartaz.dashboardtim.core.DateRanges
 import it.cartaz.dashboardtim.core.PeriodSummary
 import it.cartaz.dashboardtim.core.PresetMode
 import it.cartaz.dashboardtim.core.RenewalDetection
+import it.cartaz.dashboardtim.core.SavedSession
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SortMode
 import it.cartaz.dashboardtim.core.SummaryBuilder
@@ -91,9 +92,21 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val _state = MutableStateFlow(initialUiState(settingsStore.load()))
     val state: StateFlow<DashboardUiState> = _state.asStateFlow()
 
+    private data class LoadSignature(
+        val dataVersion: Long,
+        val settings: AppSettings,
+        val hasSession: Boolean,
+        val sessionMsisdn: String,
+        val presetMode: PresetMode,
+        val startDate: LocalDate,
+        val endDate: LocalDate,
+        val today: LocalDate,
+    )
+
     private var syncJob: Job? = null
     private var refreshJob: Job? = null
     private var toastSeq: Long = 0L
+    private var lastLoadedSignature: LoadSignature? = null
 
     private fun initialUiState(settings: AppSettings): DashboardUiState {
         val today = LocalDate.now()
@@ -113,11 +126,33 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             // The background worker may have saved settings (e.g. a detected renewal day).
-            val diskSettings = withContext(Dispatchers.IO) { settingsStore.load() }
+            val (diskSettings, session, dataVer) = withContext(Dispatchers.IO) {
+                Triple(settingsStore.load(), sessionStore.loadSession(), storage.dataVersion())
+            }
             if (diskSettings != _state.value.settings) applySettingsToState(diskSettings)
 
             val inputs = _state.value
-            val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(inputs) }
+            val today = LocalDate.now()
+            val sig = LoadSignature(
+                dataVersion = dataVer,
+                settings = inputs.settings,
+                hasSession = session.hasToken(),
+                sessionMsisdn = session.msisdn,
+                presetMode = inputs.presetMode,
+                startDate = inputs.startDate,
+                endDate = inputs.endDate,
+                today = today,
+            )
+            val prevSig = lastLoadedSignature
+            val dayRolledOver = prevSig != null && prevSig.today != today
+            if (sig == prevSig && inputs.storageError == null) {
+                if (updateWidgets) {
+                    MonthlyUsageWidgetProvider.refreshAll(app)
+                }
+                return@launch
+            }
+
+            val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(inputs, session, today) }
             // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
             _state.update { cur ->
                 cur.copy(
@@ -135,13 +170,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     rows = if (cur.sortMode == inputs.sortMode && cur.hideZeroDays == inputs.hideZeroDays) {
                         snapshot.rows
                     } else {
-                        SummaryBuilder.buildDailyRowItems(snapshot.summary, LocalDate.now(), cur.sortMode, cur.hideZeroDays)
+                        SummaryBuilder.buildDailyRowItems(snapshot.summary, today, cur.sortMode, cur.hideZeroDays)
                     },
                     chartPoints = snapshot.chartPoints,
                     selectedDayIso = cur.selectedDayIso.takeIf { iso -> snapshot.rows.any { it.isoDate == iso } }.orEmpty(),
                 )
             }
-            if (updateWidgets) {
+            lastLoadedSignature = if (snapshot.storageError == null) sig else null
+            if (updateWidgets || dayRolledOver) {
                 MonthlyUsageWidgetProvider.refreshAll(app)
             }
         }
@@ -161,9 +197,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun readStorageSnapshot(current: DashboardUiState): DashboardUiState {
-        val today = LocalDate.now()
-        val session = sessionStore.loadSession()
+    private fun readStorageSnapshot(
+        current: DashboardUiState,
+        session: SavedSession,
+        today: LocalDate,
+    ): DashboardUiState {
         val hasSession = session.hasToken()
         val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
         return try {

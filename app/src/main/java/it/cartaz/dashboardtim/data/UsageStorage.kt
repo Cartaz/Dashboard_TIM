@@ -16,6 +16,7 @@ import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Local SQLite archive with exact schema parity to the Linux desktop `usage.db`,
@@ -26,6 +27,26 @@ class UsageStorage(context: Context) : StorageRepository {
     private val appContext = context.applicationContext
     private val dbLock = Any()
     private var helper: DbHelper = DbHelper(appContext)
+    private val dataVersionCounter = AtomicLong(0L)
+    private var cachedArchiveMeta: ArchiveMeta? = null
+
+    fun dataVersion(): Long = dataVersionCounter.get()
+
+    private fun invalidateArchiveMetaLocked() {
+        cachedArchiveMeta = null
+        dataVersionCounter.incrementAndGet()
+    }
+
+    private data class ArchiveMeta(
+        val version: Long,
+        val simLines: List<SimLine>,
+        val msisdn: String,
+        val lastSyncAt: String,
+        val totalMovementsCount: Long,
+        val minDate: LocalDate?,
+        val maxDate: LocalDate?,
+        val latestRenewal: RenewalEvent?,
+    )
 
     private class DbHelper(context: Context) :
         SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
@@ -109,6 +130,7 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
+        invalidateArchiveMetaLocked()
     }
 
     fun listSimLines(): List<SimLine> = withDb { listSimLinesLocked(readableDb()) }
@@ -183,6 +205,7 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
+        invalidateArchiveMetaLocked()
     }
 
     override fun upsertRenewals(renewals: List<RenewalEvent>) = withDb {
@@ -213,6 +236,7 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
+        invalidateArchiveMetaLocked()
     }
 
     override fun renewals(msisdn: String): List<RenewalEvent> = withDb {
@@ -273,6 +297,7 @@ class UsageStorage(context: Context) : StorageRepository {
             put("value", value)
         }
         db.insertWithOnConflict("sync_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        invalidateArchiveMetaLocked()
         Unit
     }
 
@@ -295,6 +320,7 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
+        invalidateArchiveMetaLocked()
     }
 
     override fun getMetadata(key: String): String = withDb {
@@ -407,11 +433,23 @@ class UsageStorage(context: Context) : StorageRepository {
         today: LocalDate,
     ): DashboardDbSnapshot = withDb {
         val db = readableDb()
-        val simLines = listSimLinesLocked(db)
+        val currentVersion = dataVersionCounter.get()
+        val cached = cachedArchiveMeta?.takeIf { it.version == currentVersion }
+        val simLines = cached?.simLines ?: listSimLinesLocked(db)
         val msisdn = preferredMsisdn
             .ifEmpty { sessionMsisdn }
             .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
         if (msisdn.isEmpty()) {
+            cachedArchiveMeta = ArchiveMeta(
+                version = currentVersion,
+                simLines = simLines,
+                msisdn = "",
+                lastSyncAt = "",
+                totalMovementsCount = 0L,
+                minDate = null,
+                maxDate = null,
+                latestRenewal = null,
+            )
             return@withDb DashboardDbSnapshot(
                 msisdn = "",
                 simLines = simLines,
@@ -425,30 +463,44 @@ class UsageStorage(context: Context) : StorageRepository {
             )
         }
 
-        val lastSyncAt = lastSyncLocked(db, msisdn)
-        var totalCount = 0L
-        var minDate: LocalDate? = null
-        var maxDate: LocalDate? = null
-        // Separate scalar MIN/MAX let SQLite use O(log N) index endpoint seeks instead of scanning all rows.
-        db.rawQuery(
-            """
-            SELECT
-                (SELECT COUNT(*) FROM data_movements WHERE msisdn = ?),
-                (SELECT MIN(event_date) FROM data_movements WHERE msisdn = ?),
-                (SELECT MAX(event_date) FROM data_movements WHERE msisdn = ?)
-            """.trimIndent(),
-            arrayOf(msisdn, msisdn, msisdn),
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                totalCount = cursor.getLong(0).coerceAtLeast(0L)
-                minDate = if (cursor.isNull(1)) null else DateRanges.parseIsoDate(cursor.getString(1))
-                maxDate = if (cursor.isNull(2)) null else DateRanges.parseIsoDate(cursor.getString(2))
+        val meta = if (cached != null && cached.msisdn == msisdn) {
+            cached
+        } else {
+            val lastSyncAt = lastSyncLocked(db, msisdn)
+            var totalCount = 0L
+            var minDate: LocalDate? = null
+            var maxDate: LocalDate? = null
+            // Separate scalar MIN/MAX let SQLite use O(log N) index endpoint seeks instead of scanning all rows.
+            db.rawQuery(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM data_movements WHERE msisdn = ?),
+                    (SELECT MIN(event_date) FROM data_movements WHERE msisdn = ?),
+                    (SELECT MAX(event_date) FROM data_movements WHERE msisdn = ?)
+                """.trimIndent(),
+                arrayOf(msisdn, msisdn, msisdn),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    totalCount = cursor.getLong(0).coerceAtLeast(0L)
+                    minDate = if (cursor.isNull(1)) null else DateRanges.parseIsoDate(cursor.getString(1))
+                    maxDate = if (cursor.isNull(2)) null else DateRanges.parseIsoDate(cursor.getString(2))
+                }
             }
+            val latestRenewal = latestRenewalLocked(db, msisdn)
+            ArchiveMeta(
+                version = currentVersion,
+                simLines = simLines,
+                msisdn = msisdn,
+                lastSyncAt = lastSyncAt,
+                totalMovementsCount = totalCount,
+                minDate = minDate,
+                maxDate = maxDate,
+                latestRenewal = latestRenewal,
+            ).also { cachedArchiveMeta = it }
         }
 
-        val latestRenewal = latestRenewalLocked(db, msisdn)
-        val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, maxDate)
-        val byDate = if (totalCount > 0L) {
+        val coveredTo = SummaryBuilder.computeCoveredTo(meta.lastSyncAt, meta.maxDate)
+        val byDate = if (meta.totalMovementsCount > 0L) {
             queryDailyUsageMapLocked(db, msisdn, startDate, endDate)
         } else {
             emptyMap()
@@ -463,11 +515,11 @@ class UsageStorage(context: Context) : StorageRepository {
         )
         DashboardDbSnapshot(
             msisdn = msisdn,
-            simLines = simLines,
-            lastSyncAt = lastSyncAt,
-            totalMovementsCount = totalCount,
-            dataBounds = minDate to maxDate,
-            latestRenewal = latestRenewal,
+            simLines = meta.simLines,
+            lastSyncAt = meta.lastSyncAt,
+            totalMovementsCount = meta.totalMovementsCount,
+            dataBounds = meta.minDate to meta.maxDate,
+            latestRenewal = meta.latestRenewal,
             summary = summary,
         )
     }
@@ -581,12 +633,14 @@ class UsageStorage(context: Context) : StorageRepository {
             helper = DbHelper(appContext)
             // Ensure all 4 schema tables exist even if imported from an older version
             createSchema(helper.writableDatabase)
+            invalidateArchiveMetaLocked()
         } catch (e: Exception) {
             runCatching { helper.close() }
             File("${dbFile.absolutePath}-wal").delete()
             File("${dbFile.absolutePath}-shm").delete()
             backup.copyTo(dbFile, overwrite = true)
             helper = DbHelper(appContext)
+            invalidateArchiveMetaLocked()
             throw DashboardError.Storage("Import non riuscito, archivio precedente ripristinato: ${e.message}")
         }
     }
@@ -619,6 +673,7 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
+        invalidateArchiveMetaLocked()
     }
 
     companion object {

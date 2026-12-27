@@ -132,7 +132,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.refreshFromStorage()
+        viewModel.refreshFromStorage(updateWidgets = false)
     }
 
     private fun handleWidgetIntent(intent: Intent?) {
