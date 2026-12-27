@@ -175,6 +175,9 @@ object WidgetGraphicsRenderer {
         }
 
         val stride = if (n > 10) 2 else 1
+        val barRect = RectF()
+        val barPath = Path()
+        val barRadii = FloatArray(8)
 
         for ((i, pt) in points.withIndex()) {
             val centerX = padLeft + step * (i + 0.5f)
@@ -192,11 +195,14 @@ object WidgetGraphicsRenderer {
             }
 
             val r = min(4f * density, min(barW * 0.5f, barH * 0.5f))
-            val radii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            val path = Path().apply {
-                addRoundRect(RectF(left, top, left + barW, padTop + plotH), radii, Path.Direction.CW)
-            }
-            canvas.drawPath(path, barPaint)
+            barRadii[0] = r
+            barRadii[1] = r
+            barRadii[2] = r
+            barRadii[3] = r
+            barRect.set(left, top, left + barW, padTop + plotH)
+            barPath.rewind()
+            barPath.addRoundRect(barRect, barRadii, Path.Direction.CW)
+            canvas.drawPath(barPath, barPaint)
 
             if (i % stride == 0 || i == n - 1 || pt.isToday) {
                 labelPaint.color = (if (pt.isToday) TimPalette.TextPrimary else TimPalette.TextMuted).toArgb()
