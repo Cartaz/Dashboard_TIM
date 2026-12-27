@@ -133,14 +133,14 @@ object SyncScheduler {
         if (!replaceExisting && status != null && status.scheduledSyncInterval == targetInterval) {
             return
         }
-        val wm = WorkManager.getInstance(context.applicationContext)
         if (targetInterval <= 0) {
             if (status == null || status.scheduledSyncInterval != 0) {
-                wm.cancelUniqueWork(PERIODIC_WORK_NAME)
+                WorkManager.getInstance(context.applicationContext).cancelUniqueWork(PERIODIC_WORK_NAME)
                 status?.scheduledSyncInterval = 0
             }
             return
         }
+        val wm = WorkManager.getInstance(context.applicationContext)
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()

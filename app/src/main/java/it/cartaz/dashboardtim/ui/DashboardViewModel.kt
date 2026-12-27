@@ -531,9 +531,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 settingsErr = e.message
             }
         }
-        val wasNeedsLogin = widgetStatus.needsLogin
         widgetStatus.markSyncSuccess()
-        if (wasNeedsLogin && sessionStore.hasSavedSessionFile()) {
+        if (sessionStore.hasSavedSessionFile()) {
             SyncScheduler.schedulePeriodicSync(
                 app,
                 updatedSettings.autoSyncIntervalHours,

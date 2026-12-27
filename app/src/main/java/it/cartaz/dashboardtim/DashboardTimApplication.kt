@@ -1,9 +1,7 @@
 package it.cartaz.dashboardtim
 
-import android.app.ActivityManager
 import android.app.Application
-import android.app.ApplicationExitInfo
-import android.os.Build
+import android.app.job.JobScheduler
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import it.cartaz.dashboardtim.data.AndroidSessionStore
@@ -52,22 +50,19 @@ class DashboardTimApplication : Application(), Configuration.Provider {
         val alreadySynced = widgetStatusStore.scheduledSyncInterval == interval
         SyncScheduler.schedulePeriodicSync(this, interval, replaceExisting = false)
 
-        // With on-demand WorkManager init, only wake WorkManager if recovery after Force Stop is needed.
-        if (interval > 0 && alreadySynced) {
-            appScope.launch {
-                val needsRecovery = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val am = getSystemService(ActivityManager::class.java)
-                    val lastReason = runCatching {
-                        am?.getHistoricalProcessExitReasons(packageName, 0, 1)?.firstOrNull()?.reason
-                    }.getOrNull()
-                    lastReason == ApplicationExitInfo.REASON_USER_REQUESTED
-                } else {
-                    true
-                }
-                if (needsRecovery) {
+        // Post-Force-Stop recovery off the Main Thread (Force Stop clears JobScheduler & AlarmManager
+        // even when the process was already dead): 1 lightweight check, zero workdb/SQLite on normal starts.
+        appScope.launch {
+            if (interval > 0 && alreadySynced) {
+                val jobsMissing = runCatching {
+                    val js = getSystemService(JobScheduler::class.java)
+                    js?.allPendingJobs?.isEmpty() ?: true
+                }.getOrDefault(true)
+                if (jobsMissing) {
                     WorkManager.getInstance(this@DashboardTimApplication)
                 }
             }
+            MonthlyUsageWidgetProvider.ensureMidnightAlarmIfMissing(this@DashboardTimApplication)
         }
     }
 

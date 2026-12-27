@@ -39,12 +39,12 @@ class SessionAndSettingsStoresTest {
     @Test
     fun settingsStoreOverwritesCorruptFileEvenWithDefaults() {
         val file = File(tempDir.root, "settings.json")
-        file.writeText("not-json-at-all", StandardCharsets.UTF_8)
+        file.writeText("{corrupt-json", StandardCharsets.UTF_8)
         val store = SettingsStore(file)
 
         assertEquals(AppSettings(), store.load())
         store.save(AppSettings())
-        assertTrue(file.readText(StandardCharsets.UTF_8).trimStart().startsWith("{"))
+        assertTrue(file.readText(StandardCharsets.UTF_8).contains("\"monthly_limit_gb\""))
     }
 
     @Test

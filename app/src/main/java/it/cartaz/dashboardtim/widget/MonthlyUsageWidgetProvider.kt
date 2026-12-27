@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
+import androidx.annotation.RequiresApi
 import androidx.compose.ui.graphics.toArgb
 import it.cartaz.dashboardtim.DashboardTimApplication
 import it.cartaz.dashboardtim.MainActivity
@@ -165,6 +166,32 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             val appContext = context.applicationContext
             widgetScope.launch {
                 refreshAllBlocking(appContext, force)
+            }
+        }
+
+        /**
+         * Re-arms the midnight alarm if cleared by a Force Stop, without querying SQLite or
+         * rendering bitmaps when the PendingIntent is already present.
+         */
+        fun ensureMidnightAlarmIfMissing(context: Context) {
+            val appContext = context.applicationContext
+            synchronized(REFRESH_LOCK) {
+                val intent = Intent(appContext, MonthlyUsageWidgetProvider::class.java)
+                    .setAction(ACTION_DAY_CHANGED)
+                val existing = PendingIntent.getBroadcast(
+                    appContext,
+                    202,
+                    intent,
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+                )
+                if (existing != null) return
+                val manager = AppWidgetManager.getInstance(appContext)
+                val ids = manager.getAppWidgetIds(
+                    ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
+                )
+                if (ids.isNotEmpty()) {
+                    scheduleMidnightRefresh(appContext, forceReschedule = true)
+                }
             }
         }
 
@@ -397,6 +424,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 overLimit = snapshot.hasData && snapshot.isOverLimit,
             )
 
+        @RequiresApi(Build.VERSION_CODES.S)
         private fun buildResponsiveRemoteViewsApi31(
             context: Context,
             snapshot: WidgetSnapshot,
