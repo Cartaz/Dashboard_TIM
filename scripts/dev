@@ -231,16 +231,24 @@ print_failure_log() {
     grep -vE '^> Task [^ ]+ (UP-TO-DATE|NO-SOURCE|SKIPPED)$' "$TMP_LOG" || cat "$TMP_LOG"
 }
 
+run_invariants_check() {
+    local checker="$ROOT/scripts/check_invariants.py"
+    if command -v python3 >/dev/null 2>&1 && [[ -r "$checker" ]]; then
+        python3 "$checker"
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Usage: ./scripts/dev <command> [args...]
 
 Commands:
-  typecheck        Fast Kotlin compile check (main + unit tests)
+  typecheck        Fast Kotlin compile check (main + unit tests) + invariant checks
   test [filter...] Run debug unit tests (optional class/method filter, e.g. SummaryBuilderTest)
   debug            Assemble debug APK (streaming output)
   lint             Run lintDebug with concise error/warning summary
-  verify           Full verification gate (assembleDebug lintDebug testDebugUnitTest)
+  verify           Full verification gate (assembleDebug lintDebug testDebugUnitTest + invariants)
+  check            Run fast static codebase invariant checks on working-tree diff
   release          Assemble release APK with R8 (streaming output)
   env              Print resolved JAVA_HOME, ANDROID_HOME, ADB paths
   gradle <args...> Run ./gradlew with resolved JAVA_HOME and ANDROID_HOME
@@ -256,6 +264,10 @@ case "$cmd" in
     help|-h|--help)
         usage
         exit 0
+        ;;
+    check)
+        run_invariants_check
+        exit $?
         ;;
 esac
 
@@ -281,6 +293,7 @@ case "$cmd" in
     typecheck)
         t0="$(now_ns)"
         if run_buffered compileDebugKotlin compileDebugUnitTestKotlin "$@"; then
+            run_invariants_check || { echo "FAIL typecheck (invariant check failed)" >&2; exit 1; }
             t1="$(now_ns)"
             echo "PASS typecheck in $(elapsed_fmt "$t0" "$t1")"
         else
@@ -302,6 +315,7 @@ case "$cmd" in
         done
         t0="$(now_ns)"
         if run_buffered "${args[@]}"; then
+            run_invariants_check || { echo "FAIL test (invariant check failed)" >&2; exit 1; }
             t1="$(now_ns)"
             echo "PASS $(summarize_tests "$t0" "$TMP_LOG") in $(elapsed_fmt "$t0" "$t1")"
         else
@@ -325,6 +339,7 @@ case "$cmd" in
     verify)
         t0="$(now_ns)"
         if run_buffered assembleDebug lintDebug testDebugUnitTest "$@"; then
+            run_invariants_check || { echo "FAIL verify (invariant check failed)" >&2; exit 1; }
             t1="$(now_ns)"
             apk="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
             apk_info=""
