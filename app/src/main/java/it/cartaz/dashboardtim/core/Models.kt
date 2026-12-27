@@ -19,7 +19,6 @@ sealed class DashboardError(override val message: String) : Exception(message) {
 
     /** MyTIM answered, but says it has no data for the request. */
     class Unavailable(message: String) : DashboardError(message)
-    class Cancelled : DashboardError("Operazione annullata.")
     class Storage(message: String) : DashboardError(message)
     class Io(message: String) : DashboardError(message)
 }

@@ -8,7 +8,6 @@ import it.cartaz.dashboardtim.core.RenewalEvent
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.TimDefaults
 import it.cartaz.dashboardtim.core.TimStreamParser
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -96,10 +95,7 @@ class TimApiClient(
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
-                        if (cont.isActive) cont.resumeWithException(DashboardError.Cancelled())
-                        return
-                    }
+                    if (cont.isCancelled) return // a callTimeout also marks the call canceled: that is a network error
                     if (cont.isActive) {
                         val reason = e.message ?: e.javaClass.simpleName
                         cont.resumeWithException(
@@ -144,9 +140,8 @@ class TimApiClient(
                         } catch (e: DashboardError) {
                             if (cont.isActive) cont.resumeWithException(e)
                         } catch (e: IOException) {
-                            if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
-                                if (cont.isActive) cont.resumeWithException(DashboardError.Cancelled())
-                            } else if (cont.isActive) {
+                            if (cont.isCancelled) return // a callTimeout also marks the call canceled: that is a network error
+                            if (cont.isActive) {
                                 cont.resumeWithException(
                                     DashboardError.Api("Errore lettura risposta TIM: ${e.message}"),
                                 )
@@ -189,12 +184,6 @@ class TimApiClient(
      * Streams every DATI movement of a profile directly into compact [DataMovement] objects
      * without retaining raw JSON DOM pages in memory.
      */
-    suspend fun getDataMovements(msisdn: String, prof: String): ParsedMovements {
-        val aggrInfo = getAggregateDatiInfo(msisdn, prof)
-            ?: return ParsedMovements()
-        return getDataMovementsWithAggr(msisdn, prof, aggrInfo)
-    }
-
     suspend fun getDataMovementsWithAggr(
         msisdn: String,
         prof: String,
@@ -376,10 +365,7 @@ class TimApiClient(
                 cont.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
-                            if (cont.isActive) cont.resumeWithException(CancellationException())
-                            return
-                        }
+                        if (cont.isCancelled) return // a callTimeout also marks the call canceled: that is a network error
                         if (cont.isActive) {
                             cont.resumeWithException(
                                 DashboardError.Api(

@@ -11,7 +11,6 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import it.cartaz.dashboardtim.DashboardTimApplication
-import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.data.SyncOutcome
 import it.cartaz.dashboardtim.data.SyncRequest
 import it.cartaz.dashboardtim.data.SyncService
@@ -54,7 +53,6 @@ class SyncWorker(
             val request = SyncRequest(
                 msisdn = msisdn,
                 fullHistory = settings.syncHistoryMonths,
-                forceLogin = false,
             )
             when (val outcome = SyncService.runAutoSync(applicationContext, storage, sessionStore, request)) {
                 is SyncOutcome.Success -> {
@@ -80,11 +78,7 @@ class SyncWorker(
                 }
 
                 is SyncOutcome.Failure -> {
-                    if (outcome.error is DashboardError.Auth) {
-                        widgetStatus.markNeedsLogin()
-                    } else {
-                        widgetStatus.markSyncError(outcome.error.message)
-                    }
+                    widgetStatus.markSyncError(outcome.error.message)
                     MonthlyUsageWidgetProvider.refreshAll(applicationContext)
                     Result.retry()
                 }

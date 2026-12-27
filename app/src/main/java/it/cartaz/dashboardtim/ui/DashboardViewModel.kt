@@ -388,7 +388,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val request = SyncRequest(
                 msisdn = currentMsisdn,
                 fullHistory = pendingForceLoginFullHistory,
-                forceLogin = false,
             )
 
             try {
@@ -479,7 +478,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val request = SyncRequest(
                 msisdn = currentMsisdn,
                 fullHistory = _state.value.settings.syncHistoryMonths,
-                forceLogin = false,
                 forceFullHistory = pendingForceLoginFullHistory,
             )
             try {

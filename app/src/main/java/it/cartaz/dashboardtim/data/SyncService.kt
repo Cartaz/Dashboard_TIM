@@ -1,7 +1,6 @@
 package it.cartaz.dashboardtim.data
 
 import android.content.Context
-import it.cartaz.dashboardtim.core.AggrDatiInfo
 import it.cartaz.dashboardtim.core.AppSettings
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DateRanges
@@ -28,8 +27,6 @@ data class SyncRequest(
     val msisdn: String = "",
     /** Whether historical months (PROF17/PROF18) should be included when history is missing or month rolled over. */
     val fullHistory: Boolean = true,
-    /** Skip saved token and go straight to interactive login. */
-    val forceLogin: Boolean = false,
     /** Force re-downloading PROF17/PROF18 even if already synced during the current calendar month. */
     val forceFullHistory: Boolean = false,
 )
@@ -62,10 +59,6 @@ object SyncService {
         request: SyncRequest,
         onProgress: (String) -> Unit = {},
     ): SyncOutcome {
-        if (request.forceLogin) {
-            return SyncOutcome.NeedsInteractiveLogin
-        }
-
         suspend fun syncWith(token: String): SyncOutcome? = try {
             SyncOutcome.Success(syncWithClient(storage, sessionStore, request, TimApiClient(token), onProgress))
         } catch (_: DashboardError.Auth) {

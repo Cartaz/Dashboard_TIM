@@ -14,13 +14,11 @@ import it.cartaz.dashboardtim.core.TimDefaults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.resume
 
 /**
  * Android WebView + CookieManager helpers for MyTIM authentication and silent SSO token refresh.
@@ -40,7 +38,7 @@ object TimWebAuth {
      * cookies untouched so a valid SSO session can mint a fresh token automatically.
      * Invokes [onComplete] once Chromium's cookie store acknowledges all deletions.
      */
-    fun clearAuthTokenCookies(onComplete: (() -> Unit)? = null) {
+    fun clearAuthTokenCookies(onComplete: () -> Unit) {
         val cm = CookieManager.getInstance()
         val expiredBase = "$TOKEN_COOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/"
         val operations = buildList {
@@ -54,14 +52,6 @@ object TimWebAuth {
             add("https://tim.it" to "$expiredBase; Domain=.tim.it")
         }
 
-        if (onComplete == null) {
-            for ((url, cookie) in operations) {
-                cm.setCookie(url, cookie)
-            }
-            cm.flush()
-            return
-        }
-
         val remaining = AtomicInteger(operations.size)
         for ((url, cookie) in operations) {
             cm.setCookie(url, cookie) {
@@ -70,12 +60,6 @@ object TimWebAuth {
                     onComplete()
                 }
             }
-        }
-    }
-
-    suspend fun clearAuthTokenCookiesSuspended() = suspendCancellableCoroutine<Unit> { cont ->
-        clearAuthTokenCookies {
-            if (cont.isActive) cont.resume(Unit)
         }
     }
 
