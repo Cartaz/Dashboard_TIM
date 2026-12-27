@@ -10,7 +10,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,11 +60,6 @@ class MainActivity : ComponentActivity() {
                     if (uri != null) {
                         contentResolver.openInputStream(uri)?.let(viewModel::importDatabaseBackupFrom)
                     }
-                }
-
-                // Refresh local storage whenever activity returns to foreground (e.g. after background sync)
-                LaunchedEffect(Unit) {
-                    viewModel.refreshFromStorage()
                 }
 
                 when {
@@ -136,8 +130,8 @@ class MainActivity : ComponentActivity() {
         handleWidgetIntent(intent)
     }
 
-    override fun onResume() {
-        super.onResume()
+    override fun onStart() {
+        super.onStart()
         viewModel.refreshFromStorage()
     }
 

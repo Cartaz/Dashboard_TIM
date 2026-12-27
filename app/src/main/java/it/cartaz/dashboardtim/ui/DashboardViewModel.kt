@@ -95,10 +95,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private var toastSeq: Long = 0L
     private var pendingForceLoginFullHistory: Boolean = false
 
-    init {
-        refreshFromStorage()
-    }
-
     private fun initialUiState(settings: AppSettings): DashboardUiState {
         val today = LocalDate.now()
         val (start, end) = DateRanges.billingCycleForDate(today, settings.renewalDay, 0)
@@ -467,7 +463,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onWebLoginDismissed() {
         _state.update { it.copy(showLoginScreen = false) }
-        MonthlyUsageWidgetProvider.refreshAll(app)
     }
 
     fun cancelSync() {
