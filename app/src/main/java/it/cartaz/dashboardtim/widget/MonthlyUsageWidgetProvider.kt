@@ -64,8 +64,18 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             ACTION_DAY_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED,
             -> launchAsync { refreshAllBlocking(context.applicationContext, force = true) }
+
+            Intent.ACTION_MY_PACKAGE_REPLACED -> launchAsync {
+                val app = context.applicationContext as DashboardTimApplication
+                val interval = if (app.sessionStore.hasSavedSessionFile()) {
+                    app.settingsStore.load().autoSyncIntervalHours
+                } else {
+                    0
+                }
+                SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
+                refreshAllBlocking(app, force = true)
+            }
         }
     }
 

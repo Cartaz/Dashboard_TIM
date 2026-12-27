@@ -28,6 +28,7 @@ class DashboardTimApplication : Application() {
         widgetStatusStore.isSyncing = false
 
         val settings = settingsStore.load()
-        SyncScheduler.schedulePeriodicSync(this, settings.autoSyncIntervalHours)
+        val interval = if (sessionStore.hasSavedSessionFile()) settings.autoSyncIntervalHours else 0
+        SyncScheduler.schedulePeriodicSync(this, interval, replaceExisting = false)
     }
 }

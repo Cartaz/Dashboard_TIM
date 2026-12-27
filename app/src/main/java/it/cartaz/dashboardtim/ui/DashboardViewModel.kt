@@ -430,6 +430,13 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val previous = sessionStore.loadSession()
         val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
         runCatching { sessionStore.saveSession(session) }
+        if (sessionStore.hasSavedSessionFile()) {
+            SyncScheduler.schedulePeriodicSync(
+                app,
+                _state.value.settings.autoSyncIntervalHours,
+                replaceExisting = false,
+            )
+        }
         val token = session.authToken
 
         _state.update {
@@ -554,7 +561,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val updated = updatedRaw.normalized()
         try {
             settingsStore.save(updated)
-            SyncScheduler.schedulePeriodicSync(app, updated.autoSyncIntervalHours)
+            val interval = if (sessionStore.hasSavedSessionFile()) updated.autoSyncIntervalHours else 0
+            SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
         } catch (e: Exception) {
             showToast("Errore salvataggio", e.message ?: "Impossibile salvare.", isError = true)
             return
@@ -576,6 +584,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun disconnectAccount() {
         // A running sync would otherwise write its token back after the session is cleared.
         cancelSync()
+        SyncScheduler.cancelAllSyncWork(app)
         sessionStore.clearSession()
         widgetStatus.markNeedsLogin()
         _state.update { it.copy(hasSession = false) }

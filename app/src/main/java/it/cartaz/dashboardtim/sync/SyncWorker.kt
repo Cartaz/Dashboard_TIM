@@ -31,19 +31,21 @@ class SyncWorker(
         val settingsStore = app.settingsStore
         val widgetStatus = app.widgetStatusStore
 
-        val settings = settingsStore.load()
-        val msisdn = settings.activeMsisdn.ifEmpty {
-            sessionStore.loadSession().msisdn.ifEmpty {
-                storage.listSimLines().firstOrNull()?.msisdn.orEmpty()
-            }
-        }
-
-        // Never logged in, or disconnected: don't spin up the WebView SSO renewal in background.
+        // Check session first: never open SQLite or spin up WebView SSO renewal when logged out.
         val session = sessionStore.loadSession()
         if (!session.hasToken() && !session.hasRefreshToken(TimOAuth.nowEpochSec())) {
-            widgetStatus.markNeedsLogin()
-            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            if (!widgetStatus.needsLogin || widgetStatus.isSyncing || widgetStatus.lastError.isNotEmpty()) {
+                widgetStatus.markNeedsLogin()
+                MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            }
             return Result.success()
+        }
+
+        val settings = settingsStore.load()
+        val msisdn = settings.activeMsisdn.ifEmpty {
+            session.msisdn.ifEmpty {
+                storage.listSimLines().firstOrNull()?.msisdn.orEmpty()
+            }
         }
 
         widgetStatus.isSyncing = true
@@ -80,7 +82,7 @@ class SyncWorker(
                 is SyncOutcome.Failure -> {
                     widgetStatus.markSyncError(outcome.error.message)
                     MonthlyUsageWidgetProvider.refreshAll(applicationContext)
-                    Result.retry()
+                    retryOrFail()
                 }
             }
         } catch (e: CancellationException) {
@@ -91,8 +93,15 @@ class SyncWorker(
         } catch (e: Exception) {
             widgetStatus.markSyncError(e.message ?: "Errore sincronizzazione.")
             MonthlyUsageWidgetProvider.refreshAll(applicationContext)
-            Result.retry()
+            retryOrFail()
         }
+    }
+
+    private fun retryOrFail(): Result =
+        if (runAttemptCount < MAX_RETRY_ATTEMPTS) Result.retry() else Result.failure()
+
+    companion object {
+        internal const val MAX_RETRY_ATTEMPTS = 3
     }
 }
 
@@ -100,7 +109,11 @@ object SyncScheduler {
     private const val PERIODIC_WORK_NAME = "dashboard_tim_periodic_sync"
     private const val WIDGET_REFRESH_WORK_NAME = "dashboard_tim_widget_refresh"
 
-    fun schedulePeriodicSync(context: Context, intervalHours: Int) {
+    fun schedulePeriodicSync(
+        context: Context,
+        intervalHours: Int,
+        replaceExisting: Boolean = true,
+    ) {
         val wm = WorkManager.getInstance(context.applicationContext)
         if (intervalHours <= 0) {
             wm.cancelUniqueWork(PERIODIC_WORK_NAME)
@@ -118,11 +131,18 @@ object SyncScheduler {
             .setConstraints(constraints)
             .build()
 
-        wm.enqueueUniquePeriodicWork(
-            PERIODIC_WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
-            request,
-        )
+        val policy = if (replaceExisting) {
+            ExistingPeriodicWorkPolicy.UPDATE
+        } else {
+            ExistingPeriodicWorkPolicy.KEEP
+        }
+        wm.enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, policy, request)
+    }
+
+    fun cancelAllSyncWork(context: Context) {
+        val wm = WorkManager.getInstance(context.applicationContext)
+        wm.cancelUniqueWork(PERIODIC_WORK_NAME)
+        wm.cancelUniqueWork(WIDGET_REFRESH_WORK_NAME)
     }
 
     fun enqueueImmediateWidgetSync(context: Context) {
