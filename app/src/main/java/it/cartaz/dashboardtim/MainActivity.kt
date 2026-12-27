@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import it.cartaz.dashboardtim.ui.DashboardViewModel
 import it.cartaz.dashboardtim.ui.screens.DashboardScreen
@@ -69,8 +70,9 @@ class MainActivity : ComponentActivity() {
 
                 when {
                     state.showLoginScreen -> {
+                        val previousToken = remember { viewModel.currentSavedToken() }
                         MyTimLoginScreen(
-                            previousToken = viewModel.currentSavedToken(),
+                            previousToken = previousToken,
                             onTokensCaptured = viewModel::onWebLoginTokensCaptured,
                             onDismiss = viewModel::onWebLoginDismissed,
                         )

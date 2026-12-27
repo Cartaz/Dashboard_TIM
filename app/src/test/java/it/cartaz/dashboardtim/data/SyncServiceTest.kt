@@ -144,8 +144,12 @@ class SyncServiceTest {
 
     private class InMemorySession : SessionRepository {
         @Volatile var session = SavedSession()
+        val saveCount = AtomicInteger(0)
         override fun loadSession(): SavedSession = session
-        override fun saveSession(session: SavedSession) { this.session = session }
+        override fun saveSession(session: SavedSession) {
+            saveCount.incrementAndGet()
+            this.session = session
+        }
         fun clearSession() { session = SavedSession() }
     }
 
@@ -452,6 +456,18 @@ class SyncServiceTest {
         assertEquals("refresh-1", oauthSession.loadSession().refreshToken)
         assertEquals(1_800_000_000L, oauthSession.loadSession().accessExpiresAt)
         assertEquals(1_900_000_000L, oauthSession.loadSession().refreshExpiresAt)
+        assertEquals(1, oauthSession.saveCount.get())
+
+        // Routine sync with unchanged token and line skips re-encrypting & rewriting session.enc.
+        val (resRepeat, _, _) = runRoutedSync(
+            spec = RouteSpec(
+                aggrByProf = mapOf("PROF16" to empty(), "PROF17" to empty(), "PROF18" to empty()),
+            ),
+            request = SyncRequest(msisdn = line, fullHistory = false),
+            session = oauthSession,
+        )
+        resRepeat.getOrThrow()
+        assertEquals(1, oauthSession.saveCount.get())
 
         val clearedMidSync = InMemorySession().apply {
             this.session = SavedSession(authToken = "tok", refreshToken = "refresh-2")

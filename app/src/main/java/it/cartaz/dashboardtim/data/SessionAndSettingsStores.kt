@@ -10,7 +10,9 @@ import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.SavedSession
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -23,39 +25,57 @@ import javax.crypto.spec.GCMParameterSpec
 class AndroidSessionStore(context: Context) : SessionRepository {
 
     private val sessionFile = File(context.applicationContext.filesDir, "session.enc")
+    private val lock = Any()
+    private var cachedSession: SavedSession? = null
+    private var cachedKey: SecretKey? = null
 
-    override fun loadSession(): SavedSession {
-        if (!sessionFile.isFile) return SavedSession()
+    /** Fast existence check (`stat` only, zero KeyStore IPC) to skip background work when logged out. */
+    fun hasSavedSessionFile(): Boolean = synchronized(lock) {
+        cachedSession?.let { it.hasToken() || it.refreshToken.isNotBlank() } ?: sessionFile.isFile
+    }
+
+    override fun loadSession(): SavedSession = synchronized(lock) {
+        cachedSession?.let { return it }
+        if (!sessionFile.isFile) {
+            return SavedSession().also { cachedSession = it }
+        }
         return runCatching {
             val raw = sessionFile.readBytes()
-            if (raw.size <= IV_LEN) return SavedSession()
+            if (raw.size <= IV_LEN) return@runCatching SavedSession()
             val iv = raw.copyOfRange(0, IV_LEN)
             val cipherText = raw.copyOfRange(IV_LEN, raw.size)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = String(cipher.doFinal(cipherText), StandardCharsets.UTF_8)
-            SavedSession.fromJsonStr(plain)
+            val plainBytes = decryptWithKeyRetry(iv, cipherText)
+            val loaded = SavedSession.fromJsonStr(String(plainBytes, StandardCharsets.UTF_8))
+            cachedSession = loaded
+            loaded
         }.getOrDefault(SavedSession())
     }
 
     override fun saveSession(session: SavedSession) {
-        try {
-            val plainBytes = session.toJsonStr().toByteArray(StandardCharsets.UTF_8)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(plainBytes)
-            val payload = ByteArray(iv.size + encrypted.size)
-            System.arraycopy(iv, 0, payload, 0, iv.size)
-            System.arraycopy(encrypted, 0, payload, iv.size, encrypted.size)
-            atomicWriteBytes(sessionFile, payload)
-        } catch (e: Exception) {
-            throw DashboardError.Io("Impossibile salvare la sessione: ${e.message}")
+        synchronized(lock) {
+            try {
+                val normalized = session.copy(
+                    authToken = session.authToken.trim(),
+                    msisdn = session.msisdn.trim(),
+                    updatedAt = session.updatedAt.trim(),
+                    refreshToken = session.refreshToken.trim(),
+                )
+                val plainBytes = normalized.toJsonStr().toByteArray(StandardCharsets.UTF_8)
+                val payload = encryptWithKeyRetry(plainBytes)
+                atomicWriteBytes(sessionFile, payload)
+                cachedSession = normalized
+            } catch (e: Exception) {
+                throw DashboardError.Io("Impossibile salvare la sessione: ${e.message}")
+            }
         }
     }
 
     fun clearSession() {
-        runCatching { sessionFile.delete() }
+        synchronized(lock) {
+            runCatching { sessionFile.delete() }
+            cachedSession = SavedSession()
+        }
+        // Keep Chromium WebView/CookieManager work strictly outside `lock`.
         runCatching {
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)
@@ -66,10 +86,57 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         }
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun decryptWithKeyRetry(iv: ByteArray, cipherText: ByteArray): ByteArray {
+        fun decrypt(key: SecretKey): ByteArray {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            return cipher.doFinal(cipherText)
+        }
+        return try {
+            decrypt(getOrCreateKeyLocked())
+        } catch (e: GeneralSecurityException) {
+            if (cachedKey == null) throw e
+            cachedKey = null
+            decrypt(getOrCreateKeyLocked())
+        } catch (e: ProviderException) {
+            if (cachedKey == null) throw e
+            cachedKey = null
+            decrypt(getOrCreateKeyLocked())
+        }
+    }
+
+    private fun encryptWithKeyRetry(plainBytes: ByteArray): ByteArray {
+        fun encrypt(key: SecretKey): ByteArray {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val encrypted = cipher.doFinal(plainBytes)
+            val payload = ByteArray(iv.size + encrypted.size)
+            System.arraycopy(iv, 0, payload, 0, iv.size)
+            System.arraycopy(encrypted, 0, payload, iv.size, encrypted.size)
+            return payload
+        }
+        return try {
+            encrypt(getOrCreateKeyLocked())
+        } catch (e: GeneralSecurityException) {
+            if (cachedKey == null) throw e
+            cachedKey = null
+            encrypt(getOrCreateKeyLocked())
+        } catch (e: ProviderException) {
+            if (cachedKey == null) throw e
+            cachedKey = null
+            encrypt(getOrCreateKeyLocked())
+        }
+    }
+
+    private fun getOrCreateKeyLocked(): SecretKey {
+        cachedKey?.let { return it }
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) {
+            cachedKey = existing
+            return existing
+        }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
@@ -81,7 +148,7 @@ class AndroidSessionStore(context: Context) : SessionRepository {
             .setKeySize(256)
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        return generator.generateKey().also { cachedKey = it }
     }
 
     companion object {
@@ -93,24 +160,43 @@ class AndroidSessionStore(context: Context) : SessionRepository {
     }
 }
 
-class SettingsStore(context: Context) {
-    private val settingsFile = File(context.applicationContext.filesDir, "settings.json")
+class SettingsStore internal constructor(private val settingsFile: File) {
 
-    fun load(): AppSettings {
-        if (!settingsFile.isFile) return AppSettings()
-        return runCatching {
-            AppSettings.fromJsonStr(settingsFile.readText(StandardCharsets.UTF_8))
-        }.getOrDefault(AppSettings())
+    constructor(context: Context) : this(File(context.applicationContext.filesDir, "settings.json"))
+
+    private val lock = Any()
+    private var cachedSettings: AppSettings? = null
+    private var persistedOnDisk: Boolean = false
+
+    fun load(): AppSettings = synchronized(lock) {
+        cachedSettings?.let { return it }
+        if (!settingsFile.isFile) {
+            persistedOnDisk = false
+            return AppSettings().also { cachedSettings = it }
+        }
+        val raw = runCatching { settingsFile.readText(StandardCharsets.UTF_8) }.getOrNull()
+            ?: return AppSettings()
+        val parsed = AppSettings.fromJsonStr(raw)
+        val validJson = raw.trimStart().startsWith("{")
+        persistedOnDisk = validJson
+        cachedSettings = parsed
+        parsed
     }
 
     fun save(settings: AppSettings) {
-        try {
-            atomicWriteBytes(
-                settingsFile,
-                settings.normalized().toJsonStr().toByteArray(StandardCharsets.UTF_8),
-            )
-        } catch (e: Exception) {
-            throw DashboardError.Io("Impossibile salvare le impostazioni: ${e.message}")
+        synchronized(lock) {
+            val normalized = settings.normalized()
+            if (persistedOnDisk && cachedSettings == normalized) return
+            try {
+                atomicWriteBytes(
+                    settingsFile,
+                    normalized.toJsonStr().toByteArray(StandardCharsets.UTF_8),
+                )
+                cachedSettings = normalized
+                persistedOnDisk = true
+            } catch (e: Exception) {
+                throw DashboardError.Io("Impossibile salvare le impostazioni: ${e.message}")
+            }
         }
     }
 }
@@ -165,11 +251,15 @@ class WidgetStatusStore(context: Context) {
 }
 
 internal fun atomicWriteBytes(target: File, bytes: ByteArray) {
-    target.parentFile?.mkdirs()
-    val tmp = File(target.parentFile, "${target.name}.tmp")
-    tmp.writeBytes(bytes)
-    if (!tmp.renameTo(target)) {
-        tmp.copyTo(target, overwrite = true)
-        tmp.delete()
+    val parent = target.parentFile
+    parent?.mkdirs()
+    val tmp = File.createTempFile("${target.name}.", ".tmp", parent)
+    try {
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+        }
+    } finally {
+        if (tmp.exists()) tmp.delete()
     }
 }

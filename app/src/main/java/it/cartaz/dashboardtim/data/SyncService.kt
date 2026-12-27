@@ -381,10 +381,14 @@ object SyncService {
         val current = sessionStore.loadSession()
         // Disconnected while this sync was running: don't bring the session back.
         if (!current.hasToken() && current.refreshToken.isEmpty()) return
+        val normalizedToken = authToken.trim()
+        val normalizedMsisdn = msisdn.trim()
+        // Skip KeyStore encrypt + disk rewrite on routine syncs when token and line did not change.
+        if (current.authToken == normalizedToken && current.msisdn == normalizedMsisdn) return
         sessionStore.saveSession(
             current.copy(
-                authToken = authToken,
-                msisdn = msisdn,
+                authToken = normalizedToken,
+                msisdn = normalizedMsisdn,
                 updatedAt = now.format(ISO_DT_FMT),
             ),
         )
