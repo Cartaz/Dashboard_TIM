@@ -2,6 +2,7 @@ package it.cartaz.dashboardtim
 
 import android.app.Application
 import android.app.job.JobScheduler
+import android.content.ComponentCallbacks2
 import androidx.work.Configuration
 import androidx.work.WorkManager
 import it.cartaz.dashboardtim.data.AndroidSessionStore
@@ -58,6 +59,13 @@ class DashboardTimApplication : Application(), Configuration.Provider {
                 }
             }
             MonthlyUsageWidgetProvider.ensureMidnightAlarmIfMissing(this@DashboardTimApplication)
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+            MonthlyUsageWidgetProvider.clearBitmapCaches()
         }
     }
 

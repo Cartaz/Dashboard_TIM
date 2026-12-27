@@ -31,7 +31,7 @@ data class WidgetSnapshot(
     val recentPoints: List<ChartPoint>,
 ) {
     companion object {
-        fun load(context: Context): WidgetSnapshot {
+        fun load(context: Context, includeChart: Boolean = true): WidgetSnapshot {
             val app = context.applicationContext as DashboardTimApplication
             val settings = app.settingsStore.load()
             val storage = app.storage
@@ -66,14 +66,18 @@ data class WidgetSnapshot(
 
             val isStale = summary.isStale(hasData, today)
 
-            // Take up to last 14 days up to today (or end of cycle) for the large widget chart
-            val allPoints = SummaryBuilder.buildChartPoints(summary, today)
-            val todayIso = DateRanges.formatDateIso(today)
-            val upToToday = allPoints.filter { it.isoDate <= todayIso }
-            val recentPoints = when {
-                upToToday.size >= 14 -> upToToday.takeLast(14)
-                allPoints.size >= 14 -> allPoints.take(14)
-                else -> allPoints
+            // Skip formatting 30-day ChartPoints when no large widget needs the bar chart or archive is empty.
+            val recentPoints = if (includeChart && hasData) {
+                val allPoints = SummaryBuilder.buildChartPoints(summary, today)
+                val todayIso = DateRanges.formatDateIso(today)
+                val upToToday = allPoints.filter { it.isoDate <= todayIso }
+                when {
+                    upToToday.size >= 14 -> upToToday.takeLast(14)
+                    allPoints.size >= 14 -> allPoints.take(14)
+                    else -> allPoints
+                }
+            } else {
+                emptyList()
             }
 
             return WidgetSnapshot(
