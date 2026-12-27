@@ -30,6 +30,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.ceil
 
 /**
  * Responsive Home Screen Widget showing monthly MyTIM usage (2x2 compact, 4x2 medium, 4x3+ large).
@@ -105,8 +107,14 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         appWidgetId: Int,
         newOptions: Bundle,
     ) {
-        // API 31+ uses a static responsive RemoteViews size map that does not depend on newOptions.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Only re-push on API 31+ when a widget grows into the large bucket without a chart yet.
+            if (!optionsNeedLarge(newOptions) || appWidgetId in widgetsWithLarge) return
+            launchAsync {
+                refreshAllBlocking(context.applicationContext, force = true, forceIncludeLarge = true)
+            }
+            return
+        }
         launchAsync {
             updateSingleWidgetOptionsBlocking(
                 context.applicationContext,
@@ -115,6 +123,11 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 newOptions,
             )
         }
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        widgetsWithLarge.removeAll(appWidgetIds.toSet())
     }
 
     override fun onDisabled(context: Context) = launchAsync {
@@ -146,6 +159,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
 
         private var lastSnapshot: WidgetSnapshot? = null
         private var scheduledMidnightEpochMs: Long = 0L
+        private val widgetsWithLarge = ConcurrentHashMap.newKeySet<Int>()
 
         fun refreshAll(context: Context, force: Boolean = false) {
             val appContext = context.applicationContext
@@ -161,8 +175,11 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             appContext: Context,
             force: Boolean,
             forceRescheduleAlarm: Boolean = false,
+            forceIncludeLarge: Boolean = false,
         ) {
-            synchronized(REFRESH_LOCK) { refreshAllLocked(appContext, force, forceRescheduleAlarm) }
+            synchronized(REFRESH_LOCK) {
+                refreshAllLocked(appContext, force, forceRescheduleAlarm, forceIncludeLarge)
+            }
         }
 
         private fun updateWidgetsBlocking(
@@ -225,6 +242,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 if (ids.isNotEmpty()) return
                 lastSnapshot = null
                 scheduledMidnightEpochMs = 0L
+                widgetsWithLarge.clear()
                 val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
                 val intent = Intent(appContext, MonthlyUsageWidgetProvider::class.java)
                     .setAction(ACTION_DAY_CHANGED)
@@ -245,6 +263,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             appContext: Context,
             force: Boolean,
             forceRescheduleAlarm: Boolean = false,
+            forceIncludeLarge: Boolean = false,
         ) {
             val manager = AppWidgetManager.getInstance(appContext)
             val ids = manager.getAppWidgetIds(
@@ -253,13 +272,15 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             if (ids.isEmpty()) {
                 lastSnapshot = null
                 scheduledMidnightEpochMs = 0L
+                widgetsWithLarge.clear()
                 return
             }
+            widgetsWithLarge.retainAll(ids.toSet())
             scheduleMidnightRefresh(appContext, forceReschedule = forceRescheduleAlarm)
 
             val snapshot = WidgetSnapshot.load(appContext)
             if (!force && snapshot == lastSnapshot) return
-            pushViewsToWidgets(appContext, manager, ids, snapshot)
+            pushViewsToWidgets(appContext, manager, ids, snapshot, forceIncludeLarge = forceIncludeLarge)
             lastSnapshot = snapshot
         }
 
@@ -268,6 +289,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             manager: AppWidgetManager,
             ids: IntArray,
             snapshot: WidgetSnapshot,
+            forceIncludeLarge: Boolean = false,
         ) {
             val cappedDensity = appContext.resources.displayMetrics.density.coerceAtMost(2.25f)
             val gaugeBmp = renderSharedGauge(snapshot, cappedDensity)
@@ -275,6 +297,8 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             val refreshIntent = refreshBroadcastIntent(appContext)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val includeLarge = forceIncludeLarge ||
+                    ids.any { optionsNeedLarge(manager.getAppWidgetOptions(it)) }
                 val views = buildResponsiveRemoteViewsApi31(
                     context = appContext,
                     snapshot = snapshot,
@@ -282,8 +306,14 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                     cappedDensity = cappedDensity,
                     openIntent = openIntent,
                     refreshIntent = refreshIntent,
+                    includeLarge = includeLarge,
                 )
                 manager.updateAppWidget(ids, views)
+                if (includeLarge) {
+                    widgetsWithLarge.addAll(ids.asList())
+                } else {
+                    widgetsWithLarge.removeAll(ids.toSet())
+                }
                 return
             }
 
@@ -300,6 +330,43 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 )
                 manager.updateAppWidget(id, views)
             }
+        }
+
+        /**
+         * Matches AOSP `RemoteViews.fitsIn` (`ceil(dim) + 1 >= idealDim`) for the `230x200dp`
+         * large breakpoint so 2x2 / 4x2 placements skip the ~522 KB chart bitmap and Binder bytes.
+         */
+        internal fun fitsLargeSize(widthDp: Float, heightDp: Float): Boolean =
+            ceil(widthDp) + 1f >= 230f && ceil(heightDp) + 1f >= 200f
+
+        private fun optionsNeedLarge(options: Bundle): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val sizes: List<SizeF>? = runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        options.getParcelableArrayList(
+                            AppWidgetManager.OPTION_APPWIDGET_SIZES,
+                            SizeF::class.java,
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
+                    }
+                }.getOrNull()
+                if (!sizes.isNullOrEmpty()) {
+                    return sizes.any { fitsLargeSize(it.width, it.height) }
+                }
+            }
+            val maxW = maxOf(
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0),
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0),
+            )
+            val maxH = maxOf(
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0),
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0),
+            )
+            // Fresh placement or unknown launcher options: include large to avoid missing the chart.
+            if (maxW <= 0 || maxH <= 0) return true
+            return fitsLargeSize(maxW.toFloat(), maxH.toFloat())
         }
 
         /**
@@ -337,17 +404,24 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             cappedDensity: Float,
             openIntent: PendingIntent,
             refreshIntent: PendingIntent,
+            includeLarge: Boolean,
         ): RemoteViews {
             val compact = buildCompactViews(context, snapshot, gaugeBmp, openIntent, refreshIntent)
             val medium = buildMediumViews(context, snapshot, gaugeBmp, openIntent, refreshIntent)
-            val large = buildLargeViews(context, snapshot, gaugeBmp, cappedDensity, openIntent, refreshIntent)
-            return RemoteViews(
-                mapOf(
-                    SizeF(110f, 100f) to compact,
-                    SizeF(230f, 100f) to medium,
-                    SizeF(230f, 200f) to large,
-                ),
-            )
+            val mapping = LinkedHashMap<SizeF, RemoteViews>(if (includeLarge) 3 else 2)
+            mapping[SizeF(110f, 100f)] = compact
+            mapping[SizeF(230f, 100f)] = medium
+            if (includeLarge) {
+                mapping[SizeF(230f, 200f)] = buildLargeViews(
+                    context,
+                    snapshot,
+                    gaugeBmp,
+                    cappedDensity,
+                    openIntent,
+                    refreshIntent,
+                )
+            }
+            return RemoteViews(mapping)
         }
 
         private fun buildLegacyRemoteViews(
