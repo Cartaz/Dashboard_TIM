@@ -13,6 +13,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -53,6 +54,14 @@ class TimApiClient(
             .build()
     }
 
+    // Allows multi-MB /DATI streams to finish on slow 3G/LTE links while readTimeout(30s) still
+    // catches stalled/dropped connections and callTimeout(180s) bounds slow-drip servers.
+    private val streamingHttp: OkHttpClient = if (timeoutSeconds == TimDefaults.REQUEST_TIMEOUT_SECONDS) {
+        STREAMING_HTTP_CLIENT
+    } else {
+        http
+    }
+
     private fun buildHeaders(): Headers {
         val now = LocalDateTime.now()
         val dateStr = DateRanges.formatDateIso(now.toLocalDate())
@@ -82,6 +91,7 @@ class TimApiClient(
     private suspend fun <T> getStreamed(
         path: String,
         params: List<Pair<String, String>>? = null,
+        client: OkHttpClient = http,
         parser: (InputStream) -> T,
     ): T {
         val urlBuilder = "$baseUrl$path".toHttpUrl().newBuilder()
@@ -93,7 +103,7 @@ class TimApiClient(
             .get()
             .build()
 
-        val call = http.newCall(request)
+        val call = client.newCall(request)
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -163,11 +173,11 @@ class TimApiClient(
     }
 
     suspend fun getSimLines(): List<SimLine> =
-        getStreamed("/api/v6/consistenze", null, TimStreamParser::parseSimLines)
+        getStreamed("/api/v6/consistenze", null, parser = TimStreamParser::parseSimLines)
 
     suspend fun getAggregateDatiInfo(msisdn: String, prof: String): AggrDatiInfo? {
         val params = balanceMovementParams(prof = prof, pageWidth = "5")
-        return getStreamed("/api/balanceMovements/$msisdn/AGGR", params, TimStreamParser::parseAggrDatiInfo)
+        return getStreamed("/api/balanceMovements/$msisdn/AGGR", params, parser = TimStreamParser::parseAggrDatiInfo)
     }
 
     /**
@@ -204,7 +214,7 @@ class TimApiClient(
                 cdrKey = lastCdrKey,
                 pageNumber = pageNumber,
             )
-            val page = getStreamed("/api/balanceMovements/$msisdn/DATI", params) { stream ->
+            val page = getStreamed("/api/balanceMovements/$msisdn/DATI", params, client = streamingHttp) { stream ->
                 TimStreamParser.parseDatiPageInto(stream, msisdn, prof, accumulator)
             }
 
@@ -274,20 +284,32 @@ class TimApiClient(
     )
 
     companion object {
-        private const val MAX_PAGES = 50
+        private const val MAX_PAGES = 250
         private val RANDOM = SecureRandom()
         private val HEX_LOWER = "0123456789abcdef".toCharArray()
         private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
         private val TIME_MS_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT)
 
-        // Shared OkHttpClient: compact bounded connection pool + shared dispatcher + HTTP/2 & TLS reuse.
+        // Shared OkHttpClient: raised per-host concurrency (8) & pool (8) so 6 concurrent sync
+        // requests never queue behind OkHttp's default 5-per-host cap; keeps 30s callTimeout for
+        // short calls & TimOAuth token POSTs.
         internal val SHARED_HTTP_CLIENT: OkHttpClient by lazy {
+            val dispatcher = Dispatcher().apply {
+                maxRequestsPerHost = 8
+            }
             OkHttpClient.Builder()
-                .connectionPool(ConnectionPool(5, 90, TimeUnit.SECONDS))
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(8, 90, TimeUnit.SECONDS))
                 .connectTimeout(TimDefaults.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .readTimeout(TimDefaults.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .writeTimeout(TimDefaults.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .callTimeout(TimDefaults.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val STREAMING_HTTP_CLIENT: OkHttpClient by lazy {
+            SHARED_HTTP_CLIENT.newBuilder()
+                .callTimeout(TimDefaults.STREAMING_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .build()
         }
 

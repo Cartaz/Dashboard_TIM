@@ -11,11 +11,15 @@ import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SyncResult
 import it.cartaz.dashboardtim.core.TimDefaults
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -23,6 +27,8 @@ import kotlinx.coroutines.sync.withLock
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 data class SyncRequest(
     /** Preferred line; empty or unknown falls back to the account's active line. */
@@ -231,17 +237,73 @@ object SyncService {
             }
         }
 
+        class SyncDownloads(
+            val downloadsJob: CompletableJob,
+            val fatalError: AtomicReference<Throwable?>,
+            val profileJobs: MutableMap<String, Deferred<Result<DownloadedProfile>>>,
+            val renewalJobs: MutableMap<String, Deferred<Result<List<RenewalEvent>>>>,
+        ) {
+            fun cancelAll() = downloadsJob.cancel()
+            fun finish() {
+                // Ensure the explicit SupervisorJob child always terminates so supervisorScope never hangs.
+                downloadsJob.complete()
+            }
+        }
+
+        fun recordFatalError(fatalError: AtomicReference<Throwable?>, e: Throwable) {
+            fatalError.updateAndGet { cur ->
+                when {
+                    cur is DashboardError.Auth -> cur
+                    e is DashboardError.Auth -> e
+                    else -> cur ?: e
+                }
+            }
+        }
+
         fun CoroutineScope.launchSyncJobs(
             msisdn: String,
             profiles: List<String>,
             renewalProfiles: List<String>,
             allowShortcut: Boolean,
-        ) = profiles.associateWith { prof ->
-            async {
-                runCatching { downloadProfile(client, storage, msisdn, prof, todayIso, allowShortcut) }
+        ): SyncDownloads {
+            // Isolate download cancellation from sibling jobs like `/consistenze` during speculative sync.
+            val downloadsJob = SupervisorJob(coroutineContext[Job])
+            val fatalError = AtomicReference<Throwable?>(null)
+            val profileJobs = LinkedHashMap<String, Deferred<Result<DownloadedProfile>>>(profiles.size * 2)
+            for (prof in profiles) {
+                profileJobs[prof] = async(downloadsJob) {
+                    try {
+                        Result.success(downloadProfile(client, storage, msisdn, prof, todayIso, allowShortcut))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        val skippableHistory = e is DashboardError.Unavailable && prof != "PROF16"
+                        if (!skippableHistory) {
+                            // Fail fast: abort slow sibling downloads immediately instead of waiting up to 30s+.
+                            recordFatalError(fatalError, e)
+                            downloadsJob.cancel()
+                        }
+                        Result.failure(e)
+                    }
+                }
             }
-        } to renewalProfiles.associateWith { prof ->
-            async { runCatching { client.getRenewals(msisdn, prof) } }
+            val renewalJobs = LinkedHashMap<String, Deferred<Result<List<RenewalEvent>>>>(renewalProfiles.size * 2)
+            for (prof in renewalProfiles) {
+                renewalJobs[prof] = async(downloadsJob) {
+                    try {
+                        Result.success(client.getRenewals(msisdn, prof))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        if (e !is DashboardError.Api) {
+                            recordFatalError(fatalError, e)
+                            downloadsJob.cancel()
+                        }
+                        Result.failure(e)
+                    }
+                }
+            }
+            return SyncDownloads(downloadsJob, fatalError, profileJobs, renewalJobs)
         }
 
         suspend fun fetchDefaultLine(lines: List<SimLine>): SyncResult {
@@ -259,21 +321,29 @@ object SyncService {
                         "Scarico consumi recenti da MyTIM…"
                     },
                 )
-                val (profileJobs, renewalJobs) = launchSyncJobs(msisdn, profiles, renewalProfiles, shortcut)
-                commitDownloadedData(
-                    storage = storage,
-                    msisdn = msisdn,
-                    lineReplaced = true,
-                    profiles = profiles,
-                    profileJobs = profileJobs,
-                    renewalProfiles = renewalProfiles,
-                    renewalJobs = renewalJobs,
-                    now = now,
-                    todayIso = todayIso,
-                    accountMetadataRefreshed = true,
-                    onCancelOthers = { coroutineContext.cancelChildren() },
-                    onProgress = onProgress,
-                )
+                val downloads = launchSyncJobs(msisdn, profiles, renewalProfiles, shortcut)
+                try {
+                    commitDownloadedData(
+                        storage = storage,
+                        msisdn = msisdn,
+                        lineReplaced = true,
+                        profiles = profiles,
+                        profileJobs = downloads.profileJobs,
+                        renewalProfiles = renewalProfiles,
+                        renewalJobs = downloads.renewalJobs,
+                        fatalError = downloads.fatalError,
+                        now = now,
+                        todayIso = todayIso,
+                        accountMetadataRefreshed = true,
+                        onCancelOthers = { downloads.cancelAll() },
+                        onProgress = onProgress,
+                    )
+                } catch (t: Throwable) {
+                    downloads.cancelAll()
+                    throw t
+                } finally {
+                    downloads.finish()
+                }
             }
         }
 
@@ -304,9 +374,10 @@ object SyncService {
                         msisdn = speculativeMsisdn,
                         lineReplaced = false,
                         profiles = specProfiles,
-                        profileJobs = mapOf("PROF16" to async { Result.success(prof16) }),
+                        profileJobs = mutableMapOf("PROF16" to async { Result.success(prof16) }),
                         renewalProfiles = emptyList(),
-                        renewalJobs = emptyMap(),
+                        renewalJobs = mutableMapOf(),
+                        fatalError = AtomicReference(null),
                         now = now,
                         todayIso = todayIso,
                         accountMetadataRefreshed = false,
@@ -319,38 +390,45 @@ object SyncService {
             return supervisorScope {
                 onProgress("Connessione e scarico consumi da MyTIM…")
                 val linesJob = async { client.getSimLines() }
-                val (profileJobs, renewalJobs) = launchSyncJobs(
+                val downloads = launchSyncJobs(
                     speculativeMsisdn, specProfiles, specRenewalProfiles, allowShortcut,
                 )
-
                 val lines: List<SimLine> = try {
                     linesJob.await()
                 } catch (e: Throwable) {
-                    coroutineContext.cancelChildren()
+                    downloads.cancelAll()
                     throw e
                 }
 
                 if (lines.any { it.msisdn == speculativeMsisdn }) {
-                    storage.upsertSimLines(lines)
-                    saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
-                    return@supervisorScope commitDownloadedData(
-                        storage = storage,
-                        msisdn = speculativeMsisdn,
-                        lineReplaced = false,
-                        profiles = specProfiles,
-                        profileJobs = profileJobs,
-                        renewalProfiles = specRenewalProfiles,
-                        renewalJobs = renewalJobs,
-                        now = now,
-                        todayIso = todayIso,
-                        accountMetadataRefreshed = true,
-                        onCancelOthers = { coroutineContext.cancelChildren() },
-                        onProgress = onProgress,
-                    )
+                    return@supervisorScope try {
+                        storage.upsertSimLines(lines)
+                        saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
+                        commitDownloadedData(
+                            storage = storage,
+                            msisdn = speculativeMsisdn,
+                            lineReplaced = false,
+                            profiles = specProfiles,
+                            profileJobs = downloads.profileJobs,
+                            renewalProfiles = specRenewalProfiles,
+                            renewalJobs = downloads.renewalJobs,
+                            fatalError = downloads.fatalError,
+                            now = now,
+                            todayIso = todayIso,
+                            accountMetadataRefreshed = true,
+                            onCancelOthers = { downloads.cancelAll() },
+                            onProgress = onProgress,
+                        )
+                    } catch (t: Throwable) {
+                        downloads.cancelAll()
+                        throw t
+                    } finally {
+                        downloads.finish()
+                    }
                 }
 
                 // Line changed on account (or empty): cancel speculative jobs and fetch for defaultLine
-                coroutineContext.cancelChildren()
+                downloads.cancelAll()
                 fetchDefaultLine(lines)
             }
         }
@@ -365,9 +443,10 @@ object SyncService {
         msisdn: String,
         lineReplaced: Boolean,
         profiles: List<String>,
-        profileJobs: Map<String, Deferred<Result<DownloadedProfile>>>,
+        profileJobs: MutableMap<String, Deferred<Result<DownloadedProfile>>>,
         renewalProfiles: List<String>,
-        renewalJobs: Map<String, Deferred<Result<List<RenewalEvent>>>>,
+        renewalJobs: MutableMap<String, Deferred<Result<List<RenewalEvent>>>>,
+        fatalError: AtomicReference<Throwable?>,
         now: LocalDateTime,
         todayIso: String,
         accountMetadataRefreshed: Boolean,
@@ -381,8 +460,13 @@ object SyncService {
         var historySkipped = false
 
         // Commit strictly oldest-first so an interrupted sync never leaves a hole behind the newest day.
+        // Removing each Deferred as soon as it is consumed lets GC reclaim committed movement lists immediately.
         val orderedProfiles = profiles.reversed()
         for ((idx, prof) in orderedProfiles.withIndex()) {
+            fatalError.get()?.let {
+                onCancelOthers()
+                throw it
+            }
             val label = when (prof) {
                 "PROF16" -> "Ultimi 30 giorni"
                 "PROF17" -> "Mese precedente"
@@ -390,7 +474,13 @@ object SyncService {
                 else -> prof
             }
             onProgress("Salvataggio consumi (${idx + 1}/${orderedProfiles.size}): $label…")
-            val outcome = profileJobs.getValue(prof).await()
+            val job = profileJobs.remove(prof)!!
+            val outcome = try {
+                job.await()
+            } catch (ce: CancellationException) {
+                coroutineContext.ensureActive() // outer scope cancelled by caller: propagate cancel
+                throw fatalError.get() ?: ce
+            }
             val err = outcome.exceptionOrNull()
             if (err != null) {
                 if (err is DashboardError.Unavailable && prof != "PROF16") {
@@ -399,7 +489,12 @@ object SyncService {
                     continue
                 }
                 onCancelOthers()
-                throw err
+                val preferred = fatalError.get()
+                throw if (preferred is DashboardError.Auth) preferred else err
+            }
+            fatalError.get()?.let {
+                onCancelOthers()
+                throw it
             }
             val downloaded = outcome.getOrThrow()
             val parsed = downloaded.parsed
@@ -426,7 +521,13 @@ object SyncService {
         val renewal = if (accountMetadataRefreshed) {
             onProgress("Rilevamento data rinnovo offerta…")
             for (prof in renewalProfiles) {
-                val outcome = renewalJobs.getValue(prof).await()
+                val job = renewalJobs.remove(prof)!!
+                val outcome = try {
+                    job.await()
+                } catch (ce: CancellationException) {
+                    coroutineContext.ensureActive()
+                    throw fatalError.get() ?: ce
+                }
                 val err = outcome.exceptionOrNull()
                 if (err != null) {
                     if (err is DashboardError.Api) {

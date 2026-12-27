@@ -11,6 +11,7 @@ object TimDefaults {
     const val MYTIM_HOST = "mytim.tim.it"
 
     const val REQUEST_TIMEOUT_SECONDS = 30L
+    const val STREAMING_CALL_TIMEOUT_SECONDS = 180L
     const val CONNECT_TIMEOUT_SECONDS = 10L
     const val SILENT_REFRESH_TIMEOUT_SECONDS = 20L
 

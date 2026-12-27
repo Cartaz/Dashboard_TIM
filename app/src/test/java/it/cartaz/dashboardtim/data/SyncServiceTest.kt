@@ -788,4 +788,48 @@ class SyncServiceTest {
             runHandlers.remove(runKey)
         }
     }
+
+    @Test
+    fun prof16AuthFailureFailsFastWhileOlderProfilesStall() = runTest {
+        val runKey = "r${runCounter.incrementAndGet()}"
+        runHandlers[runKey] = { req, path ->
+            val prof = req.requestUrl!!.queryParameter("prof") ?: "PROF16"
+            when {
+                path.endsWith("/consistenze") ->
+                    MockResponse().setResponseCode(200).setBody("""{"status":"OK","sim":[{"fullMsisdn":"$line","active":true}]}""")
+                path.endsWith("/AGGR") && prof == "PROF16" ->
+                    MockResponse().setResponseCode(401).setBody("""{"error":"expired"}""")
+                path.endsWith("/AGGR") ->
+                    MockResponse().setResponseCode(200)
+                        .setHeadersDelay(4, java.util.concurrent.TimeUnit.SECONDS)
+                        .setBody(empty())
+                else ->
+                    MockResponse().setResponseCode(200)
+                        .setHeadersDelay(4, java.util.concurrent.TimeUnit.SECONDS)
+                        .setBody(empty())
+            }
+        }
+        try {
+            val client = TimApiClient(
+                authToken = "tok",
+                baseUrl = sharedServer.url("/$runKey").toString(),
+                timeoutSeconds = 6,
+            )
+            val t0 = System.nanoTime()
+            val res = runCatching {
+                SyncService.syncWithClient(
+                    storage = InMemoryStorage(),
+                    sessionStore = InMemorySession().apply { session = SavedSession(authToken = "tok") },
+                    request = SyncRequest(msisdn = line, fullHistory = true),
+                    client = client,
+                    now = FIXED_NOW,
+                )
+            }
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("Expected Auth error, got $res", res.exceptionOrNull() is DashboardError.Auth)
+            assertTrue("Expected fail-fast < 1500ms while PROF18/PROF17 stalled 4s, took ${elapsedMs}ms", elapsedMs < 1500L)
+        } finally {
+            runHandlers.remove(runKey)
+        }
+    }
 }
