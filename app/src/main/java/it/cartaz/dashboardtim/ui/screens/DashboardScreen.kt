@@ -108,14 +108,15 @@ fun DashboardScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        PullToRefreshBox(
-            isRefreshing = pulledToRefresh && state.syncing,
-            onRefresh = {
-                pulledToRefresh = true
-                onSync()
-            },
-            modifier = Modifier.fillMaxSize(),
-        ) {
+        if (state.initialLoadDone) {
+            PullToRefreshBox(
+                isRefreshing = pulledToRefresh && state.syncing,
+                onRefresh = {
+                    pulledToRefresh = true
+                    onSync()
+                },
+                modifier = Modifier.fillMaxSize(),
+            ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -203,6 +204,7 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
         }
 
         // Custom Date Range Dialog

@@ -35,24 +35,19 @@ class DashboardTimApplication : Application(), Configuration.Provider {
         sessionStore = AndroidSessionStore(this)
         settingsStore = SettingsStore(this)
         widgetStatusStore = WidgetStatusStore(this)
-        // A new process cannot have a sync running yet: clear a flag left by a killed process.
-        if (widgetStatusStore.isSyncing) {
-            widgetStatusStore.isSyncing = false
-            MonthlyUsageWidgetProvider.refreshAll(this, force = true)
-        }
-
-        val settings = settingsStore.load()
-        val interval = if (sessionStore.hasSavedSessionFile() && !widgetStatusStore.needsLogin) {
-            settings.autoSyncIntervalHours
-        } else {
-            0
-        }
-        val alreadySynced = widgetStatusStore.scheduledSyncInterval == interval
-        SyncScheduler.schedulePeriodicSync(this, interval, replaceExisting = false)
-
-        // Post-Force-Stop recovery off the Main Thread (Force Stop clears JobScheduler & AlarmManager
-        // even when the process was already dead): 1 lightweight check, zero workdb/SQLite on normal starts.
+        // Keep Application.onCreate() free of disk I/O, JSON parsing, SharedPreferences blocking,
+        // and WorkManager SQLite initialization so Activity creation & first frame start immediately.
         appScope.launch {
+            if (widgetStatusStore.clearStaleSyncingFlagFromPreviousProcess()) {
+                MonthlyUsageWidgetProvider.refreshAll(this@DashboardTimApplication, force = true)
+            }
+
+            val (interval, alreadySynced) = SyncScheduler.syncStartupPeriodicSchedule(
+                this@DashboardTimApplication,
+            )
+
+            // Post-Force-Stop recovery (Force Stop clears JobScheduler & AlarmManager
+            // even when the process was already dead): 1 lightweight check, zero workdb/SQLite on normal starts.
             if (interval > 0 && alreadySynced) {
                 val jobsMissing = runCatching {
                     val js = getSystemService(JobScheduler::class.java)

@@ -121,11 +121,37 @@ object SyncScheduler {
     private const val PERIODIC_WORK_NAME = "dashboard_tim_periodic_sync"
     private const val WIDGET_REFRESH_WORK_NAME = "dashboard_tim_widget_refresh"
     internal const val KEY_MANUAL_REFRESH = "manual_refresh"
+    private val scheduleLock = Any()
+
+    /**
+     * Atomically evaluates settings/session state under [scheduleLock] and reconciles periodic sync
+     * on cold start so a delayed startup coroutine cannot race with disconnect or settings saves.
+     * Returns `(targetInterval, alreadySynced)`.
+     */
+    fun syncStartupPeriodicSchedule(app: DashboardTimApplication): Pair<Int, Boolean> = synchronized(scheduleLock) {
+        val settings = app.settingsStore.load()
+        val interval = if (app.sessionStore.hasSavedSessionFile() && !app.widgetStatusStore.needsLogin) {
+            settings.autoSyncIntervalHours.coerceAtLeast(0)
+        } else {
+            0
+        }
+        val alreadySynced = app.widgetStatusStore.scheduledSyncInterval == interval
+        schedulePeriodicSyncLocked(app, interval, replaceExisting = false)
+        interval to alreadySynced
+    }
 
     fun schedulePeriodicSync(
         context: Context,
         intervalHours: Int,
         replaceExisting: Boolean = true,
+    ) = synchronized(scheduleLock) {
+        schedulePeriodicSyncLocked(context, intervalHours, replaceExisting)
+    }
+
+    private fun schedulePeriodicSyncLocked(
+        context: Context,
+        intervalHours: Int,
+        replaceExisting: Boolean,
     ) {
         val app = context.applicationContext as? DashboardTimApplication
         val status = app?.widgetStatusStore
@@ -162,14 +188,14 @@ object SyncScheduler {
         status?.scheduledSyncInterval = targetInterval
     }
 
-    fun cancelPeriodicSync(context: Context) {
+    fun cancelPeriodicSync(context: Context) = synchronized(scheduleLock) {
         val status = (context.applicationContext as? DashboardTimApplication)?.widgetStatusStore
         if (status != null && status.scheduledSyncInterval == 0) return
         WorkManager.getInstance(context.applicationContext).cancelUniqueWork(PERIODIC_WORK_NAME)
         status?.scheduledSyncInterval = 0
     }
 
-    fun cancelAllSyncWork(context: Context) {
+    fun cancelAllSyncWork(context: Context) = synchronized(scheduleLock) {
         val wm = WorkManager.getInstance(context.applicationContext)
         wm.cancelUniqueWork(PERIODIC_WORK_NAME)
         wm.cancelUniqueWork(WIDGET_REFRESH_WORK_NAME)

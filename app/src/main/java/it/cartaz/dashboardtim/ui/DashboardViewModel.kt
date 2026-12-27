@@ -76,6 +76,7 @@ data class DashboardUiState(
     val showLoginScreen: Boolean = false,
     val showSettings: Boolean = false,
     val showCustomRangeDialog: Boolean = false,
+    val initialLoadDone: Boolean = false,
     val toast: ToastBanner? = null,
 ) {
     fun isStale(today: LocalDate = LocalDate.now()): Boolean = summary.isStale(hasData, today)
@@ -89,7 +90,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val settingsStore = app.settingsStore
     private val widgetStatus = app.widgetStatusStore
 
-    private val _state = MutableStateFlow(initialUiState(settingsStore.load()))
+    // Zero synchronous disk I/O or JSON parsing on the Main Thread during Activity creation.
+    private val _state = MutableStateFlow(initialUiState(AppSettings()))
     val state: StateFlow<DashboardUiState> = _state.asStateFlow()
 
     private data class LoadSignature(
@@ -105,8 +107,23 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     private var syncJob: Job? = null
     private var refreshJob: Job? = null
+    private var saveSettingsJob: Job? = null
+    private var disconnectJob: Job? = null
     private var toastSeq: Long = 0L
     private var lastLoadedSignature: LoadSignature? = null
+    private var lastRefreshStartedDataVersion: Long = -1L
+
+    init {
+        refreshFromStorage(updateWidgets = false)
+    }
+
+    /** Called from Activity.onStart(): avoids cancelling an identical in-flight cold-start prefetch. */
+    fun onForeground() {
+        if (refreshJob?.isActive == true && storage.dataVersion() == lastRefreshStartedDataVersion) {
+            return
+        }
+        refreshFromStorage(updateWidgets = false)
+    }
 
     private fun initialUiState(settings: AppSettings): DashboardUiState {
         val today = LocalDate.now()
@@ -118,44 +135,78 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             summary = SummaryBuilder.buildPeriodSummaryFromMap(
                 start, end, settings.monthlyLimitGb, emptyMap(), today, null,
             ),
+            initialLoadDone = false,
         )
     }
 
     fun refreshFromStorage(updateWidgets: Boolean = true) {
         // Latest request wins: an older snapshot must never land after a newer one.
         refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            // The background worker may have saved settings (e.g. a detected renewal day).
-            val (diskSettings, session, dataVer) = withContext(Dispatchers.IO) {
-                Triple(settingsStore.load(), sessionStore.loadSession(), storage.dataVersion())
-            }
-            if (diskSettings != _state.value.settings) applySettingsToState(diskSettings)
+        val startDataVer = storage.dataVersion()
+        lastRefreshStartedDataVersion = startDataVer
+        val initialInputs = _state.value
+        val prevSig = lastLoadedSignature
 
-            val inputs = _state.value
+        refreshJob = viewModelScope.launch {
+            disconnectJob?.join()
             val today = LocalDate.now()
-            val sig = LoadSignature(
-                dataVersion = dataVer,
-                settings = inputs.settings,
-                hasSession = session.hasToken(),
-                sessionMsisdn = session.msisdn,
-                presetMode = inputs.presetMode,
-                startDate = inputs.startDate,
-                endDate = inputs.endDate,
-                today = today,
-            )
-            val prevSig = lastLoadedSignature
-            val dayRolledOver = prevSig != null && prevSig.today != today
-            if (sig == prevSig && inputs.storageError == null) {
+            val outcome = withContext(Dispatchers.IO) {
+                val diskSettings = settingsStore.load()
+                val dataVer = storage.dataVersion()
+                // Skip hardware AndroidKeyStore TEE IPC on cold start whenever activeMsisdn is configured.
+                val hasSessionFile = sessionStore.hasSavedSessionFile()
+                val (hasSession, sessionMsisdn) = if (diskSettings.activeMsisdn.isEmpty() && hasSessionFile) {
+                    val s = sessionStore.loadSession()
+                    s.hasToken() to s.msisdn
+                } else {
+                    (hasSessionFile && !widgetStatus.needsLogin) to ""
+                }
+                val (effectiveStart, effectiveEnd) = if (
+                    initialInputs.presetMode == PresetMode.CYCLE &&
+                    (!initialInputs.initialLoadDone || diskSettings != initialInputs.settings)
+                ) {
+                    DateRanges.billingCycleForDate(today, diskSettings.renewalDay, initialInputs.cycleOffset)
+                } else {
+                    initialInputs.startDate to initialInputs.endDate
+                }
+                val effectiveInputs = initialInputs.copy(
+                    settings = diskSettings,
+                    startDate = effectiveStart,
+                    endDate = effectiveEnd,
+                )
+                val sig = LoadSignature(
+                    dataVersion = dataVer,
+                    settings = diskSettings,
+                    hasSession = hasSession,
+                    sessionMsisdn = sessionMsisdn,
+                    presetMode = effectiveInputs.presetMode,
+                    startDate = effectiveStart,
+                    endDate = effectiveEnd,
+                    today = today,
+                )
+                val dayRolledOver = prevSig != null && prevSig.today != today
+                if (sig == prevSig && effectiveInputs.storageError == null && initialInputs.initialLoadDone) {
+                    Triple(sig, null, dayRolledOver)
+                } else {
+                    val snap = readStorageSnapshot(effectiveInputs, hasSession, sessionMsisdn, today)
+                    Triple(sig, snap, dayRolledOver)
+                }
+            }
+
+            val (sig, snapshot, dayRolledOver) = outcome
+            if (snapshot == null) {
                 if (updateWidgets) {
                     MonthlyUsageWidgetProvider.refreshAll(app)
                 }
                 return@launch
             }
 
-            val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(inputs, session, today) }
             // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
             _state.update { cur ->
                 cur.copy(
+                    settings = snapshot.settings,
+                    startDate = snapshot.startDate,
+                    endDate = snapshot.endDate,
                     msisdn = snapshot.msisdn,
                     simLines = snapshot.simLines,
                     hasSession = snapshot.hasSession,
@@ -166,8 +217,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     lastRenewalLabel = snapshot.lastRenewalLabel,
                     storageError = snapshot.storageError,
                     summary = snapshot.summary,
+                    initialLoadDone = true,
                     // Sort/filter may have changed while the snapshot was read: rebuild rows from them.
-                    rows = if (cur.sortMode == inputs.sortMode && cur.hideZeroDays == inputs.hideZeroDays) {
+                    rows = if (cur.sortMode == initialInputs.sortMode && cur.hideZeroDays == initialInputs.hideZeroDays) {
                         snapshot.rows
                     } else {
                         SummaryBuilder.buildDailyRowItems(snapshot.summary, today, cur.sortMode, cur.hideZeroDays)
@@ -190,24 +242,17 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             cur.startDate to cur.endDate
         }
 
-    private fun applySettingsToState(settings: AppSettings) {
-        _state.update { cur ->
-            val (start, end) = cycleRangeOrCurrent(cur, settings.renewalDay)
-            cur.copy(settings = settings, startDate = start, endDate = end)
-        }
-    }
-
     private fun readStorageSnapshot(
         current: DashboardUiState,
-        session: SavedSession,
+        hasSession: Boolean,
+        sessionMsisdn: String,
         today: LocalDate,
     ): DashboardUiState {
-        val hasSession = session.hasToken()
         val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
         return try {
             val dbSnap = storage.readDashboardSnapshot(
                 preferredMsisdn = current.settings.activeMsisdn,
-                sessionMsisdn = session.msisdn,
+                sessionMsisdn = sessionMsisdn,
                 startDate = current.startDate,
                 endDate = current.endDate,
                 limitGb = limitGb,
@@ -384,13 +429,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startSync(forceLogin: Boolean = false) {
-        if (_state.value.syncing) {
+        if (_state.value.syncing || syncJob?.isActive == true) {
             showToast("Operazione in corso", "Sincronizzazione già in corso.", isError = true)
             return
         }
-
-        val currentSettings = _state.value.settings
-        val currentMsisdn = _state.value.msisdn
 
         if (forceLogin || widgetStatus.needsLogin) {
             openInteractiveLoginFlow()
@@ -398,6 +440,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         launchSyncJob("Errore imprevisto.") {
+            disconnectJob?.join()
+            saveSettingsJob?.join()
+            val currentSettings = _state.value.settings
+            val currentMsisdn = _state.value.msisdn
+
             _state.update {
                 it.copy(
                     syncing = true,
@@ -440,8 +487,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openInteractiveLoginFlow() {
-        if (_state.value.syncing) return
+        if (_state.value.syncing || syncJob?.isActive == true) return
         launchSyncJob("Errore connessione MyTIM.") {
+            disconnectJob?.join()
+            saveSettingsJob?.join()
             _state.update {
                 it.copy(
                     showSettings = false,
@@ -461,7 +510,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onWebLoginTokensCaptured(tokens: TimOAuth.Tokens) {
-        val currentMsisdn = _state.value.msisdn
         val token = tokens.accessToken.trim()
 
         _state.update {
@@ -473,6 +521,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         launchSyncJob("Errore imprevisto.") {
+            disconnectJob?.join()
+            saveSettingsJob?.join()
+            val currentMsisdn = _state.value.msisdn
             val savedOk = withContext(Dispatchers.IO + NonCancellable) {
                 val previous = sessionStore.loadSession()
                 val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
@@ -519,25 +570,29 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun finishSyncSuccess(previousMsisdn: String, result: SyncResult) {
-        // Start from the saved file: the background worker may have changed it since the app loaded it.
-        val curSettings = runCatching { settingsStore.load() }.getOrDefault(_state.value.settings)
-        val updatedSettings = SyncService.applySyncToSettings(curSettings, previousMsisdn, result)
-        var settingsErr: String? = null
-        if (updatedSettings != curSettings) {
-            try {
-                settingsStore.save(updatedSettings)
-            } catch (e: Exception) {
-                settingsErr = e.message
+    private suspend fun finishSyncSuccess(previousMsisdn: String, result: SyncResult) {
+        val fallbackSettings = _state.value.settings
+        val (updatedSettings, settingsErr) = withContext(Dispatchers.IO + NonCancellable) {
+            // Start from the saved file: the background worker may have changed it since the app loaded it.
+            val curSettings = runCatching { settingsStore.load() }.getOrDefault(fallbackSettings)
+            val updated = SyncService.applySyncToSettings(curSettings, previousMsisdn, result)
+            var err: String? = null
+            if (updated != curSettings) {
+                try {
+                    settingsStore.save(updated)
+                } catch (e: Exception) {
+                    err = e.message
+                }
             }
-        }
-        widgetStatus.markSyncSuccess()
-        if (sessionStore.hasSavedSessionFile()) {
-            SyncScheduler.schedulePeriodicSync(
-                app,
-                updatedSettings.autoSyncIntervalHours,
-                replaceExisting = false,
-            )
+            widgetStatus.markSyncSuccess()
+            if (sessionStore.hasSavedSessionFile()) {
+                SyncScheduler.schedulePeriodicSync(
+                    app,
+                    updated.autoSyncIntervalHours,
+                    replaceExisting = false,
+                )
+            }
+            updated to err
         }
 
         val (nextStart, nextEnd) = cycleRangeOrCurrent(_state.value, updatedSettings.renewalDay)
@@ -605,43 +660,66 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun saveSettings(updatedRaw: AppSettings) {
         val updated = updatedRaw.normalized()
-        try {
-            val prevInterval = settingsStore.load().autoSyncIntervalHours
-            settingsStore.save(updated)
-            if (updated.autoSyncIntervalHours != prevInterval) {
-                val interval = if (sessionStore.hasSavedSessionFile() && !widgetStatus.needsLogin) {
-                    updated.autoSyncIntervalHours
-                } else {
-                    0
+        val prevSave = saveSettingsJob
+        saveSettingsJob = viewModelScope.launch {
+            prevSave?.join()
+            disconnectJob?.join()
+            val saveErr = withContext(Dispatchers.IO + NonCancellable) {
+                try {
+                    val prevInterval = settingsStore.load().autoSyncIntervalHours
+                    settingsStore.save(updated)
+                    if (updated.autoSyncIntervalHours != prevInterval) {
+                        val interval = if (sessionStore.hasSavedSessionFile() && !widgetStatus.needsLogin) {
+                            updated.autoSyncIntervalHours
+                        } else {
+                            0
+                        }
+                        SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
+                    }
+                    null
+                } catch (e: Exception) {
+                    e.message ?: "Impossibile salvare."
                 }
-                SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
             }
-        } catch (e: Exception) {
-            showToast("Errore salvataggio", e.message ?: "Impossibile salvare.", isError = true)
-            return
-        }
+            if (saveErr != null) {
+                showToast("Errore salvataggio", saveErr, isError = true)
+                return@launch
+            }
 
-        val (s, e) = cycleRangeOrCurrent(_state.value, updated.renewalDay)
-        _state.update {
-            it.copy(
-                settings = updated,
-                startDate = s,
-                endDate = e,
-                showSettings = false,
-            )
+            val (s, e) = cycleRangeOrCurrent(_state.value, updated.renewalDay)
+            _state.update {
+                it.copy(
+                    settings = updated,
+                    startDate = s,
+                    endDate = e,
+                    showSettings = false,
+                )
+            }
+            refreshFromStorage()
+            showToast("Impostazioni salvate", "Le preferenze e il widget sono stati aggiornati.", isError = false)
         }
-        refreshFromStorage()
-        showToast("Impostazioni salvate", "Le preferenze e il widget sono stati aggiornati.", isError = false)
     }
 
     fun disconnectAccount() {
         // A running sync would otherwise write its token back after the session is cleared.
         cancelSync()
-        SyncScheduler.cancelAllSyncWork(app)
-        sessionStore.clearSession()
-        widgetStatus.markNeedsLogin()
         _state.update { it.copy(hasSession = false) }
-        MonthlyUsageWidgetProvider.refreshAll(app)
+        val prevDisconnect = disconnectJob
+        disconnectJob = viewModelScope.launch {
+            prevDisconnect?.join()
+            withContext(Dispatchers.IO + NonCancellable) {
+                // Clear session file & mark needsLogin BEFORE WorkManager cancel so concurrent
+                // refreshes or periodic-sync checks immediately observe logged-out state.
+                sessionStore.clearSessionFileOnly()
+                widgetStatus.markNeedsLogin()
+                SyncScheduler.cancelAllSyncWork(app)
+                sessionStore.clearWebCookiesOnly()
+            }
+            withContext(Dispatchers.Main.immediate + NonCancellable) {
+                sessionStore.clearWebStorageOnly()
+            }
+            MonthlyUsageWidgetProvider.refreshAll(app)
+        }
         showToast("Sessione scollegata", "Al prossimo aggiornamento verrà richiesto l'accesso.", isError = false)
     }
 
@@ -719,6 +797,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun importDatabaseBackupFrom(inputStream: InputStream) {
         viewModelScope.launch {
             try {
+                disconnectJob?.join()
                 withContext(Dispatchers.IO) {
                     val tmp = File(app.cacheDir, "dashboard-tim-import.db")
                     try {
@@ -727,9 +806,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     } finally {
                         tmp.delete()
                     }
+                    // Importing an archive does not log in: only clear the prompt if a session exists.
+                    if (sessionStore.hasSavedSessionFile() && sessionStore.loadSession().hasToken()) {
+                        widgetStatus.needsLogin = false
+                    }
                 }
-                // Importing an archive does not log in: only clear the prompt if a session exists.
-                if (sessionStore.loadSession().hasToken()) widgetStatus.needsLogin = false
                 refreshFromStorage()
                 showToast(
                     "Archivio importato",

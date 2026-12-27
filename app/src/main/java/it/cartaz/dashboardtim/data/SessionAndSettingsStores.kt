@@ -31,7 +31,8 @@ class AndroidSessionStore(context: Context) : SessionRepository {
 
     /** Fast existence check (`stat` only, zero KeyStore IPC) to skip background work when logged out. */
     fun hasSavedSessionFile(): Boolean = synchronized(lock) {
-        cachedSession?.let { it.hasToken() || it.refreshToken.isNotBlank() } ?: sessionFile.isFile
+        cachedSession?.let { it.hasToken() || it.refreshToken.isNotBlank() }
+            ?: (sessionFile.isFile && sessionFile.length() > IV_LEN)
     }
 
     override fun loadSession(): SavedSession = synchronized(lock) {
@@ -39,16 +40,24 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         if (!sessionFile.isFile) {
             return SavedSession().also { cachedSession = it }
         }
-        return runCatching {
+        return try {
             val raw = sessionFile.readBytes()
-            if (raw.size <= IV_LEN) return@runCatching SavedSession()
+            if (raw.size <= IV_LEN) {
+                return SavedSession().also { cachedSession = it }
+            }
             val iv = raw.copyOfRange(0, IV_LEN)
             val cipherText = raw.copyOfRange(IV_LEN, raw.size)
             val plainBytes = decryptWithKeyRetry(iv, cipherText)
             val loaded = SavedSession.fromJsonStr(String(plainBytes, StandardCharsets.UTF_8))
             cachedSession = loaded
             loaded
-        }.getOrDefault(SavedSession())
+        } catch (_: GeneralSecurityException) {
+            SavedSession().also { cachedSession = it }
+        } catch (_: ProviderException) {
+            SavedSession().also { cachedSession = it }
+        } catch (_: Exception) {
+            SavedSession()
+        }
     }
 
     override fun saveSession(session: SavedSession) {
@@ -70,20 +79,34 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         }
     }
 
-    fun clearSession() {
+    /** Deletes `session.enc` and resets the in-memory cache (safe on background IO threads). */
+    fun clearSessionFileOnly() {
         synchronized(lock) {
             runCatching { sessionFile.delete() }
             cachedSession = SavedSession()
         }
-        // Keep Chromium WebView/CookieManager work strictly outside `lock`.
+    }
+
+    /** Removes WebView cookies (safe on background IO threads). */
+    fun clearWebCookiesOnly() {
         runCatching {
             val cm = CookieManager.getInstance()
             cm.removeAllCookies(null)
             cm.flush()
         }
+    }
+
+    /** Clears WebStorage (must be invoked on the Main Thread per Android WebView contract). */
+    fun clearWebStorageOnly() {
         runCatching {
             WebStorage.getInstance().deleteAllData()
         }
+    }
+
+    fun clearSession() {
+        clearSessionFileOnly()
+        clearWebCookiesOnly()
+        clearWebStorageOnly()
     }
 
     private fun decryptWithKeyRetry(iv: ByteArray, cipherText: ByteArray): ByteArray {
@@ -202,15 +225,76 @@ class SettingsStore internal constructor(private val settingsFile: File) {
 }
 
 /**
+ * Pure JVM state gate coordinating the persisted `isSyncing` flag across cold-start stale-flag
+ * cleanup and concurrent widget refresh taps.
+ */
+internal class SyncingFlagGate(
+    private val readPersisted: () -> Boolean,
+    private val writePersisted: (Boolean) -> Unit,
+) {
+    private val lock = Any()
+    private var touchedInProcess = false
+
+    fun clearStaleFromPreviousProcess(): Boolean = synchronized(lock) {
+        if (touchedInProcess) return false
+        touchedInProcess = true
+        if (!readPersisted()) return false
+        writePersisted(false)
+        true
+    }
+
+    fun tryBegin(isSyncInProgress: () -> Boolean): Boolean = synchronized(lock) {
+        // Ignore a persisted `true` from a previous dead process if this process has not touched it yet.
+        if (isSyncInProgress() || (touchedInProcess && readPersisted())) return false
+        touchedInProcess = true
+        writePersisted(true)
+        true
+    }
+
+    fun isSyncingInCurrentProcess(): Boolean = synchronized(lock) {
+        touchedInProcess && readPersisted()
+    }
+
+    fun markTouched() = synchronized(lock) {
+        touchedInProcess = true
+    }
+}
+
+/**
  * Lightweight ephemeral state shared between WorkManager, MainActivity and the Home Screen Widget.
  */
 class WidgetStatusStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val lock = Any()
+    private val syncingGate = SyncingFlagGate(
+        readPersisted = { prefs.getBoolean(KEY_SYNCING, false) },
+        writePersisted = { value -> prefs.edit().putBoolean(KEY_SYNCING, value).apply() },
+    )
+
+    /**
+     * Clears a stale `isSyncing` flag left over from a previous killed process, without racing
+     * against a widget refresh that already started in this process.
+     */
+    fun clearStaleSyncingFlagFromPreviousProcess(): Boolean = synchronized(lock) {
+        syncingGate.clearStaleFromPreviousProcess()
+    }
+
+    /** Atomically checks and sets `isSyncing = true` to serialize concurrent widget refresh taps. */
+    fun tryBeginWidgetSync(isSyncInProgress: () -> Boolean): Boolean = synchronized(lock) {
+        syncingGate.tryBegin(isSyncInProgress)
+    }
+
+    /** True only when a sync was actively started in the current process (ignores crashed-process leftovers). */
+    val isSyncingInCurrentProcess: Boolean
+        get() = synchronized(lock) { syncingGate.isSyncingInCurrentProcess() }
 
     var isSyncing: Boolean
         get() = prefs.getBoolean(KEY_SYNCING, false)
         set(value) = synchronized(lock) {
+            syncingGate.markTouched()
             if (prefs.getBoolean(KEY_SYNCING, false) == value) return
             prefs.edit().putBoolean(KEY_SYNCING, value).apply()
         }
@@ -238,6 +322,7 @@ class WidgetStatusStore(context: Context) {
         }
 
     fun markSyncSuccess() = synchronized(lock) {
+        syncingGate.markTouched()
         if (!prefs.getBoolean(KEY_SYNCING, false) &&
             !prefs.getBoolean(KEY_NEEDS_LOGIN, false) &&
             (prefs.getString(KEY_LAST_ERROR, "") ?: "").isEmpty()
@@ -252,6 +337,7 @@ class WidgetStatusStore(context: Context) {
     }
 
     fun markNeedsLogin() = synchronized(lock) {
+        syncingGate.markTouched()
         if (!prefs.getBoolean(KEY_SYNCING, false) &&
             prefs.getBoolean(KEY_NEEDS_LOGIN, false) &&
             (prefs.getString(KEY_LAST_ERROR, "") ?: "").isEmpty()
@@ -266,6 +352,7 @@ class WidgetStatusStore(context: Context) {
     }
 
     fun markSyncError(message: String) = synchronized(lock) {
+        syncingGate.markTouched()
         if (!prefs.getBoolean(KEY_SYNCING, false) &&
             (prefs.getString(KEY_LAST_ERROR, "") ?: "") == message
         ) {

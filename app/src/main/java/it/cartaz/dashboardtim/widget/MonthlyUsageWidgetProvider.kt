@@ -54,24 +54,24 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            ACTION_WIDGET_REFRESH -> {
+            ACTION_WIDGET_REFRESH -> launchAsync {
                 val app = context.applicationContext as DashboardTimApplication
                 val status = app.widgetStatusStore
                 if (status.needsLogin || !app.sessionStore.hasSavedSessionFile()) {
                     if (!status.needsLogin || status.isSyncing || status.lastError.isNotEmpty()) {
                         status.markNeedsLogin()
                     }
-                    launchAsync { refreshAllBlocking(app, force = false) }
-                    return
+                    refreshAllBlocking(app, force = false)
+                    return@launchAsync
                 }
-                if (status.isSyncing || SyncService.isSyncInProgress()) return
                 if (isNetworkConnected(app)) {
-                    status.isSyncing = true
+                    if (!status.tryBeginWidgetSync { SyncService.isSyncInProgress() }) return@launchAsync
                     SyncScheduler.enqueueImmediateWidgetSync(app)
                 } else {
+                    if (status.isSyncingInCurrentProcess || SyncService.isSyncInProgress()) return@launchAsync
                     status.markSyncError("Nessuna connessione")
                 }
-                launchAsync { refreshAllBlocking(app, force = false) }
+                refreshAllBlocking(app, force = false)
             }
 
             ACTION_DAY_CHANGED,
