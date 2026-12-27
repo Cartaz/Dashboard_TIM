@@ -68,7 +68,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
 
             Intent.ACTION_MY_PACKAGE_REPLACED -> launchAsync {
                 val app = context.applicationContext as DashboardTimApplication
-                val interval = if (app.sessionStore.hasSavedSessionFile()) {
+                val interval = if (app.sessionStore.hasSavedSessionFile() && !app.widgetStatusStore.needsLogin) {
                     app.settingsStore.load().autoSyncIntervalHours
                 } else {
                     0

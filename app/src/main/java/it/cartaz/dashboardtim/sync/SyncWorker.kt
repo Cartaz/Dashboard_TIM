@@ -38,6 +38,7 @@ class SyncWorker(
                 widgetStatus.markNeedsLogin()
                 MonthlyUsageWidgetProvider.refreshAll(applicationContext)
             }
+            SyncScheduler.cancelPeriodicSync(applicationContext)
             return Result.success()
         }
 
@@ -65,9 +66,18 @@ class SyncWorker(
                         runCatching { settingsStore.save(updated) }
                     }
                     if (sessionStore.loadSession().hasToken()) {
+                        val wasNeedsLogin = widgetStatus.needsLogin
                         widgetStatus.markSyncSuccess()
+                        if (wasNeedsLogin) {
+                            SyncScheduler.schedulePeriodicSync(
+                                applicationContext,
+                                updated.autoSyncIntervalHours,
+                                replaceExisting = false,
+                            )
+                        }
                     } else {
                         widgetStatus.markNeedsLogin() // disconnected while this sync was running
+                        SyncScheduler.cancelPeriodicSync(applicationContext)
                     }
                     MonthlyUsageWidgetProvider.refreshAll(applicationContext)
                     Result.success()
@@ -76,6 +86,7 @@ class SyncWorker(
                 is SyncOutcome.NeedsInteractiveLogin -> {
                     widgetStatus.markNeedsLogin()
                     MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+                    SyncScheduler.cancelPeriodicSync(applicationContext)
                     Result.success()
                 }
 
@@ -137,6 +148,10 @@ object SyncScheduler {
             ExistingPeriodicWorkPolicy.KEEP
         }
         wm.enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, policy, request)
+    }
+
+    fun cancelPeriodicSync(context: Context) {
+        WorkManager.getInstance(context.applicationContext).cancelUniqueWork(PERIODIC_WORK_NAME)
     }
 
     fun cancelAllSyncWork(context: Context) {

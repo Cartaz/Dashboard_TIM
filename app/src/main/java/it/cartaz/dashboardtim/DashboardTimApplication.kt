@@ -6,6 +6,7 @@ import it.cartaz.dashboardtim.data.SettingsStore
 import it.cartaz.dashboardtim.data.UsageStorage
 import it.cartaz.dashboardtim.data.WidgetStatusStore
 import it.cartaz.dashboardtim.sync.SyncScheduler
+import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 
 class DashboardTimApplication : Application() {
 
@@ -25,10 +26,17 @@ class DashboardTimApplication : Application() {
         settingsStore = SettingsStore(this)
         widgetStatusStore = WidgetStatusStore(this)
         // A new process cannot have a sync running yet: clear a flag left by a killed process.
-        widgetStatusStore.isSyncing = false
+        if (widgetStatusStore.isSyncing) {
+            widgetStatusStore.isSyncing = false
+            MonthlyUsageWidgetProvider.refreshAll(this, force = true)
+        }
 
         val settings = settingsStore.load()
-        val interval = if (sessionStore.hasSavedSessionFile()) settings.autoSyncIntervalHours else 0
+        val interval = if (sessionStore.hasSavedSessionFile() && !widgetStatusStore.needsLogin) {
+            settings.autoSyncIntervalHours
+        } else {
+            0
+        }
         SyncScheduler.schedulePeriodicSync(this, interval, replaceExisting = false)
     }
 }

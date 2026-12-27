@@ -29,6 +29,7 @@ import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -427,22 +428,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onWebLoginTokensCaptured(tokens: TimOAuth.Tokens) {
         val currentMsisdn = _state.value.msisdn
-        val previous = sessionStore.loadSession()
-        val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
-        runCatching { sessionStore.saveSession(session) }
-        if (sessionStore.hasSavedSessionFile()) {
-            SyncScheduler.schedulePeriodicSync(
-                app,
-                _state.value.settings.autoSyncIntervalHours,
-                replaceExisting = false,
-            )
-        }
-        val token = session.authToken
+        val token = tokens.accessToken.trim()
 
         _state.update {
             it.copy(
                 showLoginScreen = false,
-                hasSession = true,
                 syncing = true,
                 syncStatusText = "Accesso riuscito! Scarico i consumi…",
             )
@@ -451,6 +441,22 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         MonthlyUsageWidgetProvider.refreshAll(app)
 
         launchSyncJob("Errore imprevisto.") {
+            val savedOk = withContext(Dispatchers.IO + NonCancellable) {
+                val previous = sessionStore.loadSession()
+                val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
+                val persisted = runCatching { sessionStore.saveSession(session) }.isSuccess
+                if (persisted) {
+                    widgetStatus.needsLogin = false
+                    SyncScheduler.schedulePeriodicSync(
+                        app,
+                        _state.value.settings.autoSyncIntervalHours,
+                        replaceExisting = false,
+                    )
+                }
+                persisted
+            }
+            _state.update { it.copy(hasSession = savedOk) }
+
             val request = SyncRequest(
                 msisdn = currentMsisdn,
                 fullHistory = _state.value.settings.syncHistoryMonths,
@@ -494,7 +500,15 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 settingsErr = e.message
             }
         }
+        val wasNeedsLogin = widgetStatus.needsLogin
         widgetStatus.markSyncSuccess()
+        if (wasNeedsLogin && sessionStore.hasSavedSessionFile()) {
+            SyncScheduler.schedulePeriodicSync(
+                app,
+                updatedSettings.autoSyncIntervalHours,
+                replaceExisting = false,
+            )
+        }
 
         val (nextStart, nextEnd) = cycleRangeOrCurrent(_state.value, updatedSettings.renewalDay)
 
@@ -541,6 +555,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private fun finishSyncError(err: DashboardError) {
         if (err is DashboardError.Auth) {
             widgetStatus.markNeedsLogin()
+            SyncScheduler.cancelPeriodicSync(app)
         } else {
             widgetStatus.markSyncError(err.message)
         }
@@ -560,9 +575,16 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun saveSettings(updatedRaw: AppSettings) {
         val updated = updatedRaw.normalized()
         try {
+            val prevInterval = settingsStore.load().autoSyncIntervalHours
             settingsStore.save(updated)
-            val interval = if (sessionStore.hasSavedSessionFile()) updated.autoSyncIntervalHours else 0
-            SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
+            if (updated.autoSyncIntervalHours != prevInterval) {
+                val interval = if (sessionStore.hasSavedSessionFile() && !widgetStatus.needsLogin) {
+                    updated.autoSyncIntervalHours
+                } else {
+                    0
+                }
+                SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
+            }
         } catch (e: Exception) {
             showToast("Errore salvataggio", e.message ?: "Impossibile salvare.", isError = true)
             return
