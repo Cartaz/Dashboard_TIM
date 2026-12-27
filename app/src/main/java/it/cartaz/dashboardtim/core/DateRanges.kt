@@ -158,6 +158,23 @@ object DateRanges {
         return String(c)
     }
 
+    /** Appends ISO date YYYY-MM-DD directly into [sb] with zero intermediate CharArray/String. */
+    fun appendDateIso(sb: StringBuilder, value: LocalDate) {
+        val y = value.year
+        val m = value.monthValue
+        val d = value.dayOfMonth
+        sb.append(('0'.code + (y / 1000) % 10).toChar())
+        sb.append(('0'.code + (y / 100) % 10).toChar())
+        sb.append(('0'.code + (y / 10) % 10).toChar())
+        sb.append(('0'.code + y % 10).toChar())
+        sb.append('-')
+        sb.append(('0'.code + m / 10).toChar())
+        sb.append(('0'.code + m % 10).toChar())
+        sb.append('-')
+        sb.append(('0'.code + d / 10).toChar())
+        sb.append(('0'.code + d % 10).toChar())
+    }
+
     /** Zero-regex formatter: YYYY-MM-DD. */
     fun formatDateIso(value: LocalDate): String {
         val y = value.year

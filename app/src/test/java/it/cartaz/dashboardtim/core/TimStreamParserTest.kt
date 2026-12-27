@@ -195,4 +195,26 @@ class TimStreamParserTest {
         assertEquals("Dati", acc.movements[0].description)
         assertEquals(0, acc.skipped)
     }
+
+    @Test
+    fun sameSecondBurstAssignsSequentialOccurrenceIndicesAndInternsRotatingDescriptions() {
+        val sb = StringBuilder()
+        sb.append("""{"status":"OK","totalPages":1,"movements":[{"reqCategory":"DATI","movementsDetails":[""")
+        val descs = arrayOf("Traffico Dati", "Navigazione 5G", "Traffico Dati Estero")
+        for (i in 0 until 24) {
+            if (i > 0) sb.append(',')
+            sb.append("""{"date\u0054ime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":"${descs[i % 3]}","amount":"-0.00"}""")
+        }
+        sb.append("]}]}")
+        val acc = MovementAccumulator(24)
+        val meta = TimStreamParser.parseDatiPageInto(stream(sb.toString()), "3330000000", "PROF16", acc)
+        assertEquals(24, meta.rawDetailCount)
+        assertEquals(24, acc.movements.size)
+        for (i in 0 until 24) {
+            assertEquals(i / 3, acc.movements[i].occurrenceIndex)
+            assertEquals(0.0, acc.movements[i].amount, 0.0)
+            // Descriptions must be interned to the exact same String instance across rotations
+            assertEquals(true, acc.movements[i].description === acc.movements[i % 3].description)
+        }
+    }
 }

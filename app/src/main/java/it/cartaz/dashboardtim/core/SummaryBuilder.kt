@@ -183,27 +183,40 @@ object SummaryBuilder {
         return step * ticks.toDouble()
     }
 
+    private val CSV_SPECIAL_CHARS = charArrayOf(',', '"', '\r', '\n')
+
     /** Renders the daily summary CSV (CRLF line endings matching desktop) with zero regex. */
     fun renderPeriodCsv(daily: List<DailyUsage>): String {
         val sb = StringBuilder(daily.size * 56 + 68)
         sb.append("data,consumo_gb,consumo_mb,byte,blocchi_tim,prima_ora,ultima_ora\r\n")
         for (item in daily) {
-            sb.append(DateRanges.formatDateIso(item.day)).append(',')
+            DateRanges.appendDateIso(sb, item.day)
+            sb.append(',')
             VolumeParser.appendFixedDecimal(sb, item.totalGb(), 4, '.')
             sb.append(',')
             VolumeParser.appendFixedDecimal(sb, item.totalMb(), 2, '.')
             sb.append(',')
             sb.append(item.totalBytes).append(',')
             sb.append(item.blockCount).append(',')
-            sb.append(escapeCsv(item.firstEventTime)).append(',')
-            sb.append(escapeCsv(item.lastEventTime)).append("\r\n")
+            appendCsvField(sb, item.firstEventTime)
+            sb.append(',')
+            appendCsvField(sb, item.lastEventTime)
+            sb.append("\r\n")
         }
         return sb.toString()
     }
 
-    private fun escapeCsv(field: String): String {
-        if (field.indexOfAny(charArrayOf(',', '"', '\r', '\n')) < 0) return field
-        return "\"${field.replace("\"", "\"\"")}\""
+    private fun appendCsvField(sb: StringBuilder, field: String) {
+        if (field.indexOfAny(CSV_SPECIAL_CHARS) < 0) {
+            sb.append(field)
+            return
+        }
+        sb.append('"')
+        for (i in 0 until field.length) {
+            val ch = field[i]
+            if (ch == '"') sb.append("\"\"") else sb.append(ch)
+        }
+        sb.append('"')
     }
 
     private fun minDate(a: LocalDate, b: LocalDate): LocalDate = if (a.isBefore(b)) a else b
