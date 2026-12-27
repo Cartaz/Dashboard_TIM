@@ -52,13 +52,22 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         when (intent.action) {
             ACTION_WIDGET_REFRESH -> {
                 val app = context.applicationContext as DashboardTimApplication
+                val status = app.widgetStatusStore
+                if (status.needsLogin || !app.sessionStore.hasSavedSessionFile()) {
+                    if (!status.needsLogin || status.isSyncing || status.lastError.isNotEmpty()) {
+                        status.markNeedsLogin()
+                    }
+                    launchAsync { refreshAllBlocking(app, force = false) }
+                    return
+                }
+                if (status.isSyncing) return
                 if (isNetworkConnected(app)) {
-                    app.widgetStatusStore.isSyncing = true
+                    status.isSyncing = true
                     SyncScheduler.enqueueImmediateWidgetSync(app)
                 } else {
-                    app.widgetStatusStore.markSyncError("Nessuna connessione")
+                    status.markSyncError("Nessuna connessione")
                 }
-                launchAsync { refreshAllBlocking(app, force = true) }
+                launchAsync { refreshAllBlocking(app, force = false) }
             }
 
             ACTION_DAY_CHANGED,
@@ -454,7 +463,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         ): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_monthly_compact)
             views.setOnClickPendingIntent(R.id.widget_root, openIntent)
-            views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshIntent)
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_refresh,
+                if (snapshot.needsLogin) openIntent else refreshIntent,
+            )
             bindCommonGauge(views, snapshot, gaugeBmp)
 
             val footer = when {
@@ -483,7 +495,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             refreshIntent: PendingIntent,
         ) {
             views.setOnClickPendingIntent(R.id.widget_root, openIntent)
-            views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshIntent)
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_refresh,
+                if (snapshot.needsLogin) openIntent else refreshIntent,
+            )
             bindCommonGauge(views, snapshot, gaugeBmp)
 
             views.setTextViewText(R.id.widget_cycle_label, snapshot.cycleLabel)

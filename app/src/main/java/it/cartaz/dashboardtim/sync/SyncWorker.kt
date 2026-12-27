@@ -31,13 +31,19 @@ class SyncWorker(
         val settingsStore = app.settingsStore
         val widgetStatus = app.widgetStatusStore
 
-        // Check session first: never open SQLite or spin up WebView SSO renewal when logged out.
-        val session = sessionStore.loadSession()
-        if (!session.hasToken() && !session.hasRefreshToken(TimOAuth.nowEpochSec())) {
+        // Check login state before touching KeyStore/SQLite/WebView.
+        if (widgetStatus.needsLogin || !sessionStore.hasSavedSessionFile()) {
             if (!widgetStatus.needsLogin || widgetStatus.isSyncing || widgetStatus.lastError.isNotEmpty()) {
                 widgetStatus.markNeedsLogin()
                 MonthlyUsageWidgetProvider.refreshAll(applicationContext)
             }
+            SyncScheduler.cancelPeriodicSync(applicationContext)
+            return Result.success()
+        }
+        val session = sessionStore.loadSession()
+        if (!session.hasToken() && !session.hasRefreshToken(TimOAuth.nowEpochSec())) {
+            widgetStatus.markNeedsLogin()
+            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
             SyncScheduler.cancelPeriodicSync(applicationContext)
             return Result.success()
         }
@@ -68,15 +74,7 @@ class SyncWorker(
                         runCatching { settingsStore.save(updated) }
                     }
                     if (sessionStore.loadSession().hasToken()) {
-                        val wasNeedsLogin = widgetStatus.needsLogin
                         widgetStatus.markSyncSuccess()
-                        if (wasNeedsLogin) {
-                            SyncScheduler.schedulePeriodicSync(
-                                applicationContext,
-                                updated.autoSyncIntervalHours,
-                                replaceExisting = false,
-                            )
-                        }
                     } else {
                         widgetStatus.markNeedsLogin() // disconnected while this sync was running
                         SyncScheduler.cancelPeriodicSync(applicationContext)
