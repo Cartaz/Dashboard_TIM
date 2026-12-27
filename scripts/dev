@@ -85,6 +85,7 @@ read_sdk_dir_from_props() {
 }
 
 resolve_android_home() {
+    local force_export="${1:-0}"
     if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}" ]]; then
         return 0
     fi
@@ -96,7 +97,11 @@ resolve_android_home() {
     if [[ -r "$ROOT/local.properties" ]]; then
         sdk="$(read_sdk_dir_from_props "$ROOT/local.properties" || true)"
         if [[ -n "$sdk" ]]; then
-            export ANDROID_HOME="$sdk"
+            # Avoid mutating ANDROID_HOME for Gradle when local.properties already provides sdk.dir,
+            # so ./scripts/dev and raw ./gradlew share the exact same Configuration Cache entry.
+            if [[ "$force_export" == "1" ]]; then
+                export ANDROID_HOME="$sdk"
+            fi
             return 0
         fi
     fi
@@ -255,7 +260,11 @@ case "$cmd" in
 esac
 
 resolve_java_home
-resolve_android_home
+if [[ "$cmd" == "env" ]]; then
+    resolve_android_home 1
+else
+    resolve_android_home 0
+fi
 
 case "$cmd" in
     env)
