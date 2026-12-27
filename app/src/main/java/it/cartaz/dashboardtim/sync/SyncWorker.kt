@@ -10,6 +10,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import it.cartaz.dashboardtim.DashboardTimApplication
 import it.cartaz.dashboardtim.data.SyncOutcome
 import it.cartaz.dashboardtim.data.SyncRequest
@@ -55,10 +56,13 @@ class SyncWorker(
             }
         }
 
+        val isManualRefresh = inputData.getBoolean(SyncScheduler.KEY_MANUAL_REFRESH, false)
+
         return try {
             val request = SyncRequest(
                 msisdn = msisdn,
                 fullHistory = settings.syncHistoryMonths,
+                refreshAccountMetadata = isManualRefresh,
             )
             when (val outcome = SyncService.runAutoSync(applicationContext, storage, sessionStore, request)) {
                 is SyncOutcome.Success -> {
@@ -116,6 +120,7 @@ class SyncWorker(
 object SyncScheduler {
     private const val PERIODIC_WORK_NAME = "dashboard_tim_periodic_sync"
     private const val WIDGET_REFRESH_WORK_NAME = "dashboard_tim_widget_refresh"
+    internal const val KEY_MANUAL_REFRESH = "manual_refresh"
 
     fun schedulePeriodicSync(
         context: Context,
@@ -178,6 +183,7 @@ object SyncScheduler {
             .build()
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(constraints)
+            .setInputData(workDataOf(KEY_MANUAL_REFRESH to true))
             .build()
         // REPLACE: a tap must run now, not wait behind a failed request in retry backoff.
         wm.enqueueUniqueWork(

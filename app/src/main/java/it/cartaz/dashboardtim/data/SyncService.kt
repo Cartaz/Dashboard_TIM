@@ -29,6 +29,11 @@ data class SyncRequest(
     val msisdn: String = "",
     /** Whether historical months (PROF17/PROF18) should be included when history is missing or month rolled over. */
     val fullHistory: Boolean = true,
+    /**
+     * When `false` (periodic background syncs), skips `/consistenze` and `/ATTRINN` if they
+     * already succeeded on the same calendar day for the active line.
+     */
+    val refreshAccountMetadata: Boolean = true,
 )
 
 sealed class SyncOutcome {
@@ -264,6 +269,8 @@ object SyncService {
                     renewalProfiles = renewalProfiles,
                     renewalJobs = renewalJobs,
                     now = now,
+                    todayIso = todayIso,
+                    accountMetadataRefreshed = true,
                     onCancelOthers = { coroutineContext.cancelChildren() },
                     onProgress = onProgress,
                 )
@@ -274,6 +281,41 @@ object SyncService {
         val speculativeMsisdn = request.msisdn.trim()
         if (speculativeMsisdn.isNotEmpty()) {
             val (specProfiles, specRenewalProfiles, allowShortcut) = selectProfiles(speculativeMsisdn)
+
+            // Periodic background fast-path: once SIM lines and renewals already succeeded today,
+            // skip /consistenze and /ATTRINN (1 HTTP call if AGGR unchanged, 2 if DATI changed).
+            if (!request.refreshAccountMetadata &&
+                specProfiles == TimDefaults.QUICK_PROFILES &&
+                allowShortcut &&
+                storage.getMetadata(metaSyncDayKey(speculativeMsisdn)) == todayIso
+            ) {
+                onProgress("Scarico consumi recenti da MyTIM…")
+                val prof16 = try {
+                    downloadProfile(client, storage, speculativeMsisdn, "PROF16", todayIso, allowAggrShortcut = true)
+                } catch (unavailableErr: DashboardError.Unavailable) {
+                    val lines = client.getSimLines()
+                    if (lines.any { it.msisdn == speculativeMsisdn }) throw unavailableErr
+                    return fetchDefaultLine(lines)
+                }
+                saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
+                return supervisorScope {
+                    commitDownloadedData(
+                        storage = storage,
+                        msisdn = speculativeMsisdn,
+                        lineReplaced = false,
+                        profiles = specProfiles,
+                        profileJobs = mapOf("PROF16" to async { Result.success(prof16) }),
+                        renewalProfiles = emptyList(),
+                        renewalJobs = emptyMap(),
+                        now = now,
+                        todayIso = todayIso,
+                        accountMetadataRefreshed = false,
+                        onCancelOthers = { coroutineContext.cancelChildren() },
+                        onProgress = onProgress,
+                    )
+                }
+            }
+
             return supervisorScope {
                 onProgress("Connessione e scarico consumi da MyTIM…")
                 val linesJob = async { client.getSimLines() }
@@ -300,6 +342,8 @@ object SyncService {
                         renewalProfiles = specRenewalProfiles,
                         renewalJobs = renewalJobs,
                         now = now,
+                        todayIso = todayIso,
+                        accountMetadataRefreshed = true,
                         onCancelOthers = { coroutineContext.cancelChildren() },
                         onProgress = onProgress,
                     )
@@ -325,6 +369,8 @@ object SyncService {
         renewalProfiles: List<String>,
         renewalJobs: Map<String, Deferred<Result<List<RenewalEvent>>>>,
         now: LocalDateTime,
+        todayIso: String,
+        accountMetadataRefreshed: Boolean,
         onCancelOthers: () -> Unit,
         onProgress: (String) -> Unit,
     ): SyncResult {
@@ -376,26 +422,40 @@ object SyncService {
             warnings.add("$skipped movimenti non riconosciuti, esclusi.")
         }
 
-        onProgress("Rilevamento data rinnovo offerta…")
-        for (prof in renewalProfiles) {
-            val outcome = renewalJobs.getValue(prof).await()
-            val err = outcome.exceptionOrNull()
-            if (err != null) {
-                if (err is DashboardError.Api) continue
-                if (err is CancellationException) throw err
-                onCancelOthers()
-                throw err
+        var renewalsSucceeded = true
+        val renewal = if (accountMetadataRefreshed) {
+            onProgress("Rilevamento data rinnovo offerta…")
+            for (prof in renewalProfiles) {
+                val outcome = renewalJobs.getValue(prof).await()
+                val err = outcome.exceptionOrNull()
+                if (err != null) {
+                    if (err is DashboardError.Api) {
+                        renewalsSucceeded = false
+                        continue
+                    }
+                    if (err is CancellationException) throw err
+                    onCancelOthers()
+                    throw err
+                }
+                storage.upsertRenewals(outcome.getOrThrow())
             }
-            storage.upsertRenewals(outcome.getOrThrow())
+            RenewalDetection.detectRenewalDay(storage.renewals(msisdn))
+        } else {
+            RenewalDetection.Unknown
         }
-        val renewal = RenewalDetection.detectRenewalDay(storage.renewals(msisdn))
 
-        val metadataUpdates = LinkedHashMap<String, String>(3)
+        val metadataUpdates = LinkedHashMap<String, String>(4)
         if (savedProf16Sig != null) {
             metadataUpdates["prof16_sig:$msisdn"] = savedProf16Sig
         }
         if (!historySkipped && profiles.containsAll(listOf("PROF17", "PROF18"))) {
             metadataUpdates[historyKey(msisdn)] = now.format(MONTH_YEAR_FMT)
+        }
+        if (accountMetadataRefreshed &&
+            renewalsSucceeded &&
+            storage.getMetadata(metaSyncDayKey(msisdn)) != todayIso
+        ) {
+            metadataUpdates[metaSyncDayKey(msisdn)] = todayIso
         }
         metadataUpdates["last_sync_at:$msisdn"] = now.format(LAST_SYNC_FMT)
         storage.setMetadataBatch(metadataUpdates)
@@ -410,6 +470,7 @@ object SyncService {
     }
 
     private fun historyKey(msisdn: String) = "history_month:$msisdn"
+    private fun metaSyncDayKey(msisdn: String) = "meta_sync_day:$msisdn"
 
     private fun saveSessionNow(
         sessionStore: SessionRepository,

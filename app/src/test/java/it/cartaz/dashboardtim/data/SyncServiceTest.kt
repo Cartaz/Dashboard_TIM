@@ -98,11 +98,14 @@ class SyncServiceTest {
         val metadata = LinkedHashMap<String, String>()
         val countMovementsCalls = AtomicInteger(0)
         val hasMovementsCalls = AtomicInteger(0)
+        val upsertSimLinesCalls = AtomicInteger(0)
+        val upsertRenewalsCalls = AtomicInteger(0)
         val setMetadataCalls = AtomicInteger(0)
         val setMetadataBatchCalls = AtomicInteger(0)
         val lastMetadataBatchKeys = mutableListOf<Set<String>>()
 
         override fun upsertSimLines(lines: List<SimLine>) = synchronized(this) {
+            upsertSimLinesCalls.incrementAndGet()
             lines.forEach { this.lines[it.msisdn] = it }
         }
 
@@ -114,6 +117,7 @@ class SyncServiceTest {
         }
 
         override fun upsertRenewals(renewals: List<RenewalEvent>) = synchronized(this) {
+            upsertRenewalsCalls.incrementAndGet()
             for (r in renewals) {
                 val k = "${r.msisdn}|${r.eventDatetime}|${r.description}"
                 this.renewals[k] = r
@@ -452,6 +456,160 @@ class SyncServiceTest {
 
         val (_, _, third) = runRoutedSync(completeSpec, SyncRequest(msisdn = line, fullHistory = true), storage)
         assertTrue("Expected completed PROF18 to be skipped, got ${third.second}", third.second.none { it.contains("PROF18") })
+    }
+
+    @Test
+    fun backgroundPeriodicSyncSameDaySkipsConsistenzeAndRenewals() = runTest {
+        val storage = InMemoryStorage()
+        val aggrWithUsage = """{"status":"OK","finalCR":14.50,"movements":[{"reqCategory":"DATI","numOfEvents":1,"totalUsage":"192.00 MB"}]}"""
+        val spec = RouteSpec(
+            aggrByProf = mapOf("PROF16" to aggrWithUsage, "PROF17" to empty(), "PROF18" to empty()),
+            datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
+            renewalsByProf = mapOf("PROF16" to renewals("2026-11-15"), "PROF17" to empty()),
+        )
+        // First sync of the day refreshes lines + renewals and records meta_sync_day.
+        runRoutedSync(spec, SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = true), storage).first.getOrThrow()
+        val simUpsertsAfterFirst = storage.upsertSimLinesCalls.get()
+        val renUpsertsAfterFirst = storage.upsertRenewalsCalls.get()
+
+        // Periodic background sync on the same day with unchanged AGGR sends ONLY 1 HTTP call (/AGGR).
+        val (r2, _, sessAndPaths2) = runRoutedSync(
+            spec,
+            SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+            storage,
+        )
+        val res2 = r2.getOrThrow()
+        assertEquals(0, res2.eventsFetched)
+        assertEquals(RenewalDetection.Unknown, res2.renewal)
+        assertEquals(listOf("/api/balanceMovements/$line/AGGR?prof=PROF16"), sessAndPaths2.second)
+        assertEquals(simUpsertsAfterFirst, storage.upsertSimLinesCalls.get())
+        assertEquals(renUpsertsAfterFirst, storage.upsertRenewalsCalls.get())
+
+        // Periodic sync on the same day with new traffic sends ONLY /AGGR + /DATI (2 HTTP calls).
+        val changedSpec = spec.copy(
+            aggrByProf = mapOf("PROF16" to """{"status":"OK","finalCR":14.50,"movements":[{"reqCategory":"DATI","numOfEvents":2,"totalUsage":"384.00 MB"}]}"""),
+            datiByProf = mapOf("PROF16" to listOf(page(1, "10:20:00", "192.00 MB"))),
+        )
+        val (r3, _, sessAndPaths3) = runRoutedSync(
+            changedSpec,
+            SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+            storage,
+        )
+        assertEquals(1, r3.getOrThrow().eventsFetched)
+        assertEquals(
+            listOf(
+                "/api/balanceMovements/$line/AGGR?prof=PROF16",
+                "/api/balanceMovements/$line/DATI?prof=PROF16",
+            ),
+            sessAndPaths3.second,
+        )
+
+        // Next calendar day refreshes /consistenze and /ATTRINN again.
+        val (_, _, sessAndPaths4) = runRoutedSync(
+            changedSpec,
+            SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+            storage,
+            now = FIXED_NOW.plusDays(1),
+        )
+        assertTrue(sessAndPaths4.second.any { it.contains("/consistenze") })
+        assertTrue(sessAndPaths4.second.any { it.contains("/ATTRINN") })
+    }
+
+    @Test
+    fun failedRenewalsApiDoesNotMarkMetadataSyncedForDay() = runTest {
+        val storage = InMemoryStorage()
+        val spec = RouteSpec(
+            aggrByProf = mapOf("PROF16" to aggr(1), "PROF17" to empty(), "PROF18" to empty()),
+            datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
+            renewalsByProf = mapOf("PROF16" to "<html>503</html>", "PROF17" to empty()),
+        )
+        runRoutedSync(spec, SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = true), storage).first.getOrThrow()
+        assertEquals("", storage.getMetadata("meta_sync_day:$line"))
+
+        val (_, _, sessAndPaths2) = runRoutedSync(
+            spec.copy(renewalsByProf = mapOf("PROF16" to renewals("2026-11-15"))),
+            SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+            storage,
+        )
+        assertTrue("Expected /ATTRINN retry after previous API error", sessAndPaths2.second.any { it.contains("/ATTRINN") })
+        assertEquals("2026-11-28", storage.getMetadata("meta_sync_day:$line"))
+    }
+
+    @Test
+    fun backgroundFastPathUnavailablePreservesActiveLineAndReplacesRemovedLine() = runTest {
+        val storage = InMemoryStorage().apply {
+            upsertSimLines(listOf(SimLine("3331111111"), SimLine(line)))
+            upsertMovements(
+                listOf(
+                    DataMovement(line, "2026-11-28T10:00:00", "2026-11-28", "192.00 MB", 192L * 1024 * 1024, "d", 0.0, 0, "PROF16"),
+                ),
+            )
+            setLastSync(line, DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").format(FIXED_NOW))
+            setMetadata("history_month:$line", DateTimeFormatter.ofPattern("MM/yyyy").format(FIXED_NOW))
+            setMetadata("meta_sync_day:$line", "2026-11-28")
+        }
+        // Line is still present on the account: PROF16 KO must fail with Unavailable without switching line.
+        val (stillPresentRes, _, _) = runRoutedSync(
+            spec = RouteSpec(
+                consistenze = """{"status":"OK","sim":[{"fullMsisdn":"3331111111","active":true},{"fullMsisdn":"$line","active":true}]}""",
+                aggrByProf = mapOf("PROF16" to ko()),
+            ),
+            request = SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+            storage = storage,
+        )
+        assertTrue(stillPresentRes.exceptionOrNull() is DashboardError.Unavailable)
+
+        // Line was removed from the account: fallback switches to the remaining active line.
+        val (removedRes, _, _) = runRoutedSync(
+            spec = RouteSpec(
+                consistenze = """{"status":"OK","sim":[{"fullMsisdn":"3331111111","active":true}]}""",
+                aggrByProf = mapOf("PROF16" to ko(), "PROF17" to empty(), "PROF18" to empty()),
+            ),
+            request = SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+            storage = storage,
+        )
+        // Note: ko() on PROF16 for the new line fails with Unavailable too; verify with valid AGGR for new line:
+        assertTrue(removedRes.exceptionOrNull() is DashboardError.Unavailable)
+
+        val storage2 = InMemoryStorage().apply {
+            upsertSimLines(listOf(SimLine(line)))
+            upsertMovements(
+                listOf(
+                    DataMovement(line, "2026-11-28T10:00:00", "2026-11-28", "192.00 MB", 192L * 1024 * 1024, "d", 0.0, 0, "PROF16"),
+                ),
+            )
+            setLastSync(line, DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").format(FIXED_NOW))
+            setMetadata("history_month:$line", DateTimeFormatter.ofPattern("MM/yyyy").format(FIXED_NOW))
+            setMetadata("meta_sync_day:$line", "2026-11-28")
+        }
+        val switchedLine = "3331111111"
+        val runKey = "r${runCounter.incrementAndGet()}"
+        runHandlers[runKey] = { req, path ->
+            val prof = req.requestUrl!!.queryParameter("prof") ?: "PROF16"
+            val body = when {
+                path.endsWith("/consistenze") -> """{"status":"OK","sim":[{"fullMsisdn":"$switchedLine","active":true}]}"""
+                path.contains("/$line/AGGR") -> ko()
+                path.contains("/$switchedLine/AGGR") && prof == "PROF16" -> aggr(1)
+                path.contains("/$switchedLine/DATI") -> page(1, "11:00:00", "64 MB")
+                else -> empty()
+            }
+            MockResponse().setResponseCode(200).setBody(body)
+        }
+        try {
+            val client = TimApiClient(authToken = "tok", baseUrl = sharedServer.url("/$runKey").toString(), timeoutSeconds = 5)
+            val switched = SyncService.syncWithClient(
+                storage = storage2,
+                sessionStore = InMemorySession().apply { session = SavedSession(authToken = "tok", msisdn = line) },
+                request = SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
+                client = client,
+                now = FIXED_NOW,
+            )
+            assertTrue(switched.lineReplaced)
+            assertEquals(switchedLine, switched.msisdn)
+            assertEquals(1, switched.eventsFetched)
+        } finally {
+            runHandlers.remove(runKey)
+        }
     }
 
     @Test
