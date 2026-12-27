@@ -64,7 +64,9 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             ACTION_DAY_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_BOOT_COMPLETED,
-            -> launchAsync { refreshAllBlocking(context.applicationContext, force = true) }
+            -> launchAsync {
+                refreshAllBlocking(context.applicationContext, force = true, forceRescheduleAlarm = true)
+            }
 
             Intent.ACTION_MY_PACKAGE_REPLACED -> launchAsync {
                 val app = context.applicationContext as DashboardTimApplication
@@ -74,7 +76,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                     0
                 }
                 SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
-                refreshAllBlocking(app, force = true)
+                refreshAllBlocking(app, force = true, forceRescheduleAlarm = true)
             }
         }
     }
@@ -92,13 +94,17 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         appWidgetManager: AppWidgetManager,
         appWidgetId: Int,
         newOptions: Bundle,
-    ) = launchAsync {
-        updateSingleWidgetOptionsBlocking(
-            context.applicationContext,
-            appWidgetManager,
-            appWidgetId,
-            newOptions,
-        )
+    ) {
+        // API 31+ uses a static responsive RemoteViews size map that does not depend on newOptions.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
+        launchAsync {
+            updateSingleWidgetOptionsBlocking(
+                context.applicationContext,
+                appWidgetManager,
+                appWidgetId,
+                newOptions,
+            )
+        }
     }
 
     override fun onDisabled(context: Context) = launchAsync {
@@ -129,6 +135,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         }
 
         private var lastSnapshot: WidgetSnapshot? = null
+        private var scheduledMidnightEpochMs: Long = 0L
 
         fun refreshAll(context: Context, force: Boolean = false) {
             val appContext = context.applicationContext
@@ -140,8 +147,12 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         private val REFRESH_LOCK = Any()
 
         /** Serialized: each refresh loads the snapshot inside the lock, so the last one shown is the newest. */
-        private fun refreshAllBlocking(appContext: Context, force: Boolean) {
-            synchronized(REFRESH_LOCK) { refreshAllLocked(appContext, force) }
+        private fun refreshAllBlocking(
+            appContext: Context,
+            force: Boolean,
+            forceRescheduleAlarm: Boolean = false,
+        ) {
+            synchronized(REFRESH_LOCK) { refreshAllLocked(appContext, force, forceRescheduleAlarm) }
         }
 
         private fun updateWidgetsBlocking(
@@ -178,7 +189,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 val gaugeBmp = renderSharedGauge(snapshot, cappedDensity)
                 val openIntent = openAppIntent(appContext, openLogin = !snapshot.hasData || snapshot.needsLogin)
                 val refreshIntent = refreshBroadcastIntent(appContext)
-                val views = buildResponsiveRemoteViews(
+                val views = buildLegacyRemoteViews(
                     context = appContext,
                     snapshot = snapshot,
                     options = newOptions,
@@ -203,6 +214,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 )
                 if (ids.isNotEmpty()) return
                 lastSnapshot = null
+                scheduledMidnightEpochMs = 0L
                 val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
                 val intent = Intent(appContext, MonthlyUsageWidgetProvider::class.java)
                     .setAction(ACTION_DAY_CHANGED)
@@ -219,16 +231,21 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun refreshAllLocked(appContext: Context, force: Boolean) {
+        private fun refreshAllLocked(
+            appContext: Context,
+            force: Boolean,
+            forceRescheduleAlarm: Boolean = false,
+        ) {
             val manager = AppWidgetManager.getInstance(appContext)
             val ids = manager.getAppWidgetIds(
                 ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
             )
             if (ids.isEmpty()) {
                 lastSnapshot = null
+                scheduledMidnightEpochMs = 0L
                 return
             }
-            scheduleMidnightRefresh(appContext)
+            scheduleMidnightRefresh(appContext, forceReschedule = forceRescheduleAlarm)
 
             val snapshot = WidgetSnapshot.load(appContext)
             if (!force && snapshot == lastSnapshot) return
@@ -280,7 +297,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
          * cycle move on even when auto-sync is off. Inexact and non-waking: no special permission,
          * delivered at the first wake-up after midnight. Re-armed on every refresh.
          */
-        private fun scheduleMidnightRefresh(context: Context) {
+        private fun scheduleMidnightRefresh(context: Context, forceReschedule: Boolean = false) {
+            val nextMidnight = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault())
+                .toInstant().toEpochMilli() + 60_000L
+            if (!forceReschedule && nextMidnight == scheduledMidnightEpochMs) return
             val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
             val intent = Intent(context, MonthlyUsageWidgetProvider::class.java).setAction(ACTION_DAY_CHANGED)
             val pending = PendingIntent.getBroadcast(
@@ -289,9 +309,8 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val nextMidnight = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault())
-                .toInstant().toEpochMilli() + 60_000L
             alarms.set(AlarmManager.RTC, nextMidnight, pending)
+            scheduledMidnightEpochMs = nextMidnight
         }
 
         private fun renderSharedGauge(snapshot: WidgetSnapshot, cappedDensity: Float): Bitmap =
@@ -300,20 +319,6 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 remainingPercent = if (snapshot.hasData) snapshot.remainingPercent.toFloat() else 0f,
                 overLimit = snapshot.hasData && snapshot.isOverLimit,
             )
-
-        private fun buildResponsiveRemoteViews(
-            context: Context,
-            snapshot: WidgetSnapshot,
-            options: Bundle,
-            gaugeBmp: Bitmap,
-            cappedDensity: Float,
-            openIntent: PendingIntent,
-            refreshIntent: PendingIntent,
-        ): RemoteViews = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            buildResponsiveRemoteViewsApi31(context, snapshot, gaugeBmp, cappedDensity, openIntent, refreshIntent)
-        } else {
-            buildLegacyRemoteViews(context, snapshot, options, gaugeBmp, cappedDensity, openIntent, refreshIntent)
-        }
 
         private fun buildResponsiveRemoteViewsApi31(
             context: Context,

@@ -49,8 +49,10 @@ class SyncWorker(
             }
         }
 
-        widgetStatus.isSyncing = true
-        MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+        if (!widgetStatus.isSyncing) {
+            widgetStatus.isSyncing = true
+            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+        }
 
         return try {
             val request = SyncRequest(
