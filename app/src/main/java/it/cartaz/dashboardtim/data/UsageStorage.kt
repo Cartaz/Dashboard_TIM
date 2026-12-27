@@ -114,6 +114,9 @@ class UsageStorage(context: Context) : StorageRepository {
                     line_type = excluded.line_type,
                     active = excluded.active,
                     updated_at = excluded.updated_at
+                WHERE status != excluded.status
+                   OR line_type != excluded.line_type
+                   OR active != excluded.active
                 """.trimIndent(),
             ).use { stmt ->
                 for (line in valid) {

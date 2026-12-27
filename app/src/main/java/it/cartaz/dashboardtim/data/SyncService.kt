@@ -142,7 +142,8 @@ object SyncService {
         }
         if (allowAggrShortcut && sig != null && storage.getMetadata("prof16_sig:$msisdn") == sig) {
             // Same calendar day & identical AGGR event count + total usage + finalCR -> zero new blocks.
-            return DownloadedProfile(ParsedMovements(), sig)
+            // Signature is already stored identically: return null to avoid rewriting it.
+            return DownloadedProfile(ParsedMovements(), null)
         }
         val parsed = client.getDataMovementsWithAggr(msisdn, prof, aggr)
         return DownloadedProfile(parsed, sig)

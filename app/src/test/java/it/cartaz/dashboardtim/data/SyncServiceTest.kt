@@ -100,6 +100,7 @@ class SyncServiceTest {
         val hasMovementsCalls = AtomicInteger(0)
         val setMetadataCalls = AtomicInteger(0)
         val setMetadataBatchCalls = AtomicInteger(0)
+        val lastMetadataBatchKeys = mutableListOf<Set<String>>()
 
         override fun upsertSimLines(lines: List<SimLine>) = synchronized(this) {
             lines.forEach { this.lines[it.msisdn] = it }
@@ -144,6 +145,7 @@ class SyncServiceTest {
 
         override fun setMetadataBatch(entries: Map<String, String>) = synchronized(this) {
             setMetadataBatchCalls.incrementAndGet()
+            lastMetadataBatchKeys.add(entries.keys.toSet())
             metadata.putAll(entries)
         }
 
@@ -385,6 +387,7 @@ class SyncServiceTest {
             "Expected /DATI to be skipped when AGGR unchanged, got ${sessAndPaths2.second}",
             sessAndPaths2.second.none { it.contains("/DATI") },
         )
+        assertEquals(setOf("last_sync_at:$line"), storage.lastMetadataBatchKeys.last())
 
         // When totalUsage increases, /DATI IS fetched again
         val changedSpec = spec.copy(
