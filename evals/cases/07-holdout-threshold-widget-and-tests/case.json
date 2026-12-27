@@ -1,0 +1,6 @@
+{
+  "id": "07-holdout-threshold-widget-and-tests",
+  "split": "holdout",
+  "error_class": "E2-E7-holdout-widget-parity-and-clock",
+  "description": "Holdout: Adding a 90% threshold indicator must update both Compose UI and Home Screen Widget, and add deterministic unit tests without wall-clock calls."
+}

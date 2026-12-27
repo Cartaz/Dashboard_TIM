@@ -1,0 +1,6 @@
+{
+  "id": "04-warn-threshold-app-widget-sync",
+  "split": "train",
+  "error_class": "E2-gauge-warn-threshold-parity",
+  "description": "Changing the remaining-GB amber warning threshold must update all 3 sites across app (NeuComponents) and widget (WidgetGraphicsRenderer and MonthlyUsageWidgetProvider)."
+}

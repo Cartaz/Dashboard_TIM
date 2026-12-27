@@ -1,0 +1,6 @@
+{
+  "id": "08-holdout-storage-prune-and-session-json",
+  "split": "holdout",
+  "error_class": "E5-E9-E4-holdout-storage-flatjson-cancel",
+  "description": "Holdout: Combined SavedSession FlatJson field + UsageStorage prune keeping DB_VERSION=1/rollup/seqlock in sync + ViewModel IO/CancellationException/StateFlow safety."
+}

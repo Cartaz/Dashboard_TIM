@@ -1,0 +1,6 @@
+{
+  "id": "02-widget-status-cancel-safety",
+  "split": "train",
+  "error_class": "E2-E4-widget-syncing-flag-and-cancel",
+  "description": "ViewModel actions that set widgetStatus.isSyncing=true must always clear it (including on error and CancellationException) and never swallow CancellationException."
+}

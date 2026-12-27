@@ -1,0 +1,6 @@
+{
+  "id": "03-storage-crosslayer-delete",
+  "split": "train",
+  "error_class": "E5-E4-E2-crosslayer-storage-rollup-widget",
+  "description": "Cross-layer day-deletion feature must keep UsageStorage DB_VERSION=1, update daily_usage_summary and seqlock dataVersion, run off Main Thread without swallowing CancellationException, and refresh the widget."
+}
