@@ -1,5 +1,7 @@
 package it.cartaz.dashboardtim.data
 
+import it.cartaz.dashboardtim.core.AggrDatiInfo
+import it.cartaz.dashboardtim.core.AppSettings
 import it.cartaz.dashboardtim.core.DailyUsage
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DataMovement
@@ -442,5 +444,159 @@ class SyncServiceTest {
             ),
         )
         assertTrue("Expected an API error, got $res", res.exceptionOrNull() is DashboardError.Api)
+    }
+
+    @Test
+    fun speculativeSyncReplacesMissingLineAndStoresNewLineOnly() = runTest {
+        val oldLine = "3339999999"
+        val (res, storage, sessAndReq) = runRoutedSync(
+            spec = RouteSpec(
+                aggrByProf = mapOf("PROF16" to aggr(1), "PROF17" to empty(), "PROF18" to empty()),
+                datiByProf = mapOf("PROF16" to listOf(page(1, "10:00:00", "192.00 MB"))),
+                renewalsByProf = mapOf("PROF16" to renewals("2026-11-15"), "PROF17" to empty()),
+            ),
+            request = SyncRequest(msisdn = oldLine, fullHistory = true),
+        )
+        val syncResult = res.getOrThrow()
+        assertTrue(syncResult.lineReplaced)
+        assertEquals(line, syncResult.msisdn)
+        assertEquals(1, syncResult.eventsFetched)
+        assertEquals(0L, storage.countMovements(oldLine))
+        assertEquals(1L, storage.countMovements(line))
+        assertEquals(line, sessAndReq.first.loadSession().msisdn)
+    }
+
+    @Test
+    fun saveSessionPreservesOAuthTokensAndNeverResurrectsClearedSession() = runTest {
+        val oauthSession = InMemorySession().apply {
+            this.session = SavedSession(
+                authToken = "tok",
+                refreshToken = "refresh-1",
+                accessExpiresAt = 1_800_000_000L,
+                refreshExpiresAt = 1_900_000_000L,
+            )
+        }
+        val (res1, _, _) = runRoutedSync(
+            spec = RouteSpec(
+                aggrByProf = mapOf("PROF16" to empty(), "PROF17" to empty(), "PROF18" to empty()),
+            ),
+            session = oauthSession,
+        )
+        res1.getOrThrow()
+        assertEquals(line, oauthSession.loadSession().msisdn)
+        assertEquals("refresh-1", oauthSession.loadSession().refreshToken)
+        assertEquals(1_800_000_000L, oauthSession.loadSession().accessExpiresAt)
+        assertEquals(1_900_000_000L, oauthSession.loadSession().refreshExpiresAt)
+
+        val clearedMidSync = InMemorySession().apply {
+            this.session = SavedSession(authToken = "tok", refreshToken = "refresh-2")
+        }
+        val (res2, _, _) = runRoutedSync(
+            spec = RouteSpec(
+                aggrByProf = mapOf("PROF16" to empty(), "PROF17" to empty(), "PROF18" to empty()),
+            ),
+            session = clearedMidSync,
+            onConsistenze = { clearedMidSync.clearSession() },
+        )
+        res2.getOrThrow()
+        assertEquals("", clearedMidSync.loadSession().authToken)
+        assertEquals("", clearedMidSync.loadSession().refreshToken)
+    }
+
+    @Test
+    fun applySyncToSettingsUpdatesLineAndRenewalRespectingFlags() {
+        val base = AppSettings(renewalDay = 1, autoDetectRenewalDay = true, activeMsisdn = "")
+        val syncResult = SyncResult(
+            msisdn = line,
+            lineReplaced = true,
+            eventsFetched = 2,
+            renewal = RenewalDetection.Day(15),
+            warnings = emptyList(),
+        )
+        val updated = SyncService.applySyncToSettings(base, previousMsisdn = "", result = syncResult)
+        assertEquals(line, updated.activeMsisdn)
+        assertEquals(15, updated.renewalDay)
+
+        val manual = SyncService.applySyncToSettings(
+            base.copy(autoDetectRenewalDay = false, activeMsisdn = line),
+            previousMsisdn = line,
+            result = syncResult.copy(lineReplaced = false),
+        )
+        assertEquals(1, manual.renewalDay)
+
+        val ambiguous = SyncService.applySyncToSettings(
+            base.copy(renewalDay = 10, activeMsisdn = line),
+            previousMsisdn = line,
+            result = syncResult.copy(lineReplaced = false, renewal = RenewalDetection.Ambiguous),
+        )
+        assertEquals(10, ambiguous.renewalDay)
+    }
+
+    @Test
+    fun apiClientHandlesHttpErrorsInvalidTokenAndPaginationCursors() = runTest {
+        val runKey = "r${runCounter.incrementAndGet()}"
+        val seenQueries = ConcurrentLinkedQueue<Map<String, String?>>()
+        val nextStatus = AtomicInteger(401)
+        val pageResponses = ConcurrentLinkedQueue<String>()
+        runHandlers[runKey] = { req, path ->
+            val url = req.requestUrl!!
+            if (path.endsWith("/DATI")) {
+                seenQueries.add(
+                    mapOf(
+                        "next" to url.queryParameter("next"),
+                        "id" to url.queryParameter("id"),
+                        "cdrKey" to url.queryParameter("cdrKey"),
+                        "pageNumber" to url.queryParameter("pageNumber"),
+                    ),
+                )
+                MockResponse().setResponseCode(200).setBody(pageResponses.poll() ?: empty())
+            } else {
+                MockResponse().setResponseCode(nextStatus.get()).setBody("""{"error":"err"}""")
+            }
+        }
+        try {
+            val baseUrl = sharedServer.url("/$runKey").toString()
+            val client = TimApiClient(authToken = "tok", baseUrl = baseUrl, timeoutSeconds = 5)
+
+            // 401 and 403 map to DashboardError.Auth
+            nextStatus.set(401)
+            assertTrue(runCatching { client.getSimLines() }.exceptionOrNull() is DashboardError.Auth)
+            nextStatus.set(403)
+            assertTrue(runCatching { client.getSimLines() }.exceptionOrNull() is DashboardError.Auth)
+
+            // 500 maps to DashboardError.Api and never leaks MSISDN in the message
+            nextStatus.set(500)
+            val err500 = runCatching { client.getAggregateDatiInfo(line, "PROF16") }.exceptionOrNull()
+            assertTrue(err500 is DashboardError.Api)
+            assertTrue(err500!!.message!!.contains("(AGGR)"))
+            assertFalse("Error message leaked MSISDN: ${err500.message}", err500.message!!.contains(line))
+
+            // Invalid internal header character maps to DashboardError.Auth
+            val badClient = TimApiClient(authToken = "bad\ntoken", baseUrl = baseUrl, timeoutSeconds = 5)
+            assertTrue(runCatching { badClient.getSimLines() }.exceptionOrNull() is DashboardError.Auth)
+
+            // Pagination cursors propagate from page 1 to page 2
+            pageResponses.add(
+                """{"status":"OK","totalPages":2,"lastEventId":"evt1","lastEventCdrKey":"cdr1","movements":[{"reqCategory":"DATI","movementsDetails":[{"dateTime":"2026-11-28T10:00:00","volume":"1 MB","desc":"a"}]}]}""",
+            )
+            pageResponses.add(
+                """{"status":"OK","totalPages":2,"lastEventId":"evt2","lastEventCdrKey":"cdr2","movements":[{"reqCategory":"DATI","movementsDetails":[{"dateTime":"2026-11-28T10:05:00","volume":"2 MB","desc":"b"}]}]}""",
+            )
+            val parsed = client.getDataMovementsWithAggr(line, "PROF16", AggrDatiInfo(2, "10.00", "3 MB"))
+            assertEquals(2, parsed.movements.size)
+            val queries = seenQueries.toList()
+            assertEquals(2, queries.size)
+            assertEquals(mapOf("next" to "null", "id" to "null", "cdrKey" to "null", "pageNumber" to "null"), queries[0])
+            assertEquals(mapOf("next" to "Y", "id" to "evt1", "cdrKey" to "cdr1", "pageNumber" to "2"), queries[1])
+
+            // Empty page before totalPages fails instead of stopping silently
+            pageResponses.add("""{"status":"OK","totalPages":2,"movements":[{"reqCategory":"DATI","movementsDetails":[]}]}""")
+            val emptyErr = runCatching {
+                client.getDataMovementsWithAggr(line, "PROF16", AggrDatiInfo(2, "10.00", "3 MB"))
+            }.exceptionOrNull()
+            assertTrue(emptyErr is DashboardError.Api)
+        } finally {
+            runHandlers.remove(runKey)
+        }
     }
 }

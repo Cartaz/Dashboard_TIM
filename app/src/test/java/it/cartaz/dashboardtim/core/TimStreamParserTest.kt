@@ -141,4 +141,58 @@ class TimStreamParserTest {
             TimStreamParser.parseRenewals("3330000000", stream("{\"status\":\"OK\",\"movements\":["))
         }
     }
+
+    @Test
+    fun streamCrosses4KbBufferBoundaryWithEscapesAndUtf8() {
+        val prefix = """{"status":"OK","totalPages":1,"pad":""""
+        val mid = """","movements":[{"reqCategory":"DATI","movementsDetails":[{"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":""""
+        // Position the target description so escapes and 2/3/4-byte UTF-8 straddle byte 4096.
+        val padLen = (4090 - (prefix.length + mid.length)).coerceAtLeast(1)
+        val expectedDesc = "xx_\\u00e0_é_€_📱_fine"
+        val json = buildString {
+            append(prefix)
+            repeat(padLen) { append('a') }
+            append(mid)
+            append(expectedDesc)
+            append("""","amount":0}]}]}""")
+        }
+        val bytes = json.toByteArray(StandardCharsets.UTF_8)
+        assertEquals(true, bytes.size > 4096)
+
+        val acc = MovementAccumulator()
+        val meta = TimStreamParser.parseDatiPageInto(ByteArrayInputStream(bytes), "3330000000", "PROF16", acc)
+        assertEquals(1, meta.rawDetailCount)
+        assertEquals(1, acc.movements.size)
+        assertEquals("xx_à_é_€_📱_fine", acc.movements[0].description)
+        assertEquals(192L * 1024L * 1024L, acc.movements[0].volumeBytes)
+    }
+
+    @Test
+    fun streamRollsBackDetailsWhenNonDatiCategoryFollowsDetails() {
+        val page = """{
+            "status":"OK",
+            "totalPages":1,
+            "movements":[
+                {
+                    "movementsDetails":[
+                        {"dateTime":"2026-11-28T09:00:00","volume":"50.00 MB","desc":"Voce","amount":0},
+                        {"dateTime":"2026-11-28T09:00:00","volume":"50.00 MB","desc":"Voce","amount":0}
+                    ],
+                    "reqCategory":"VOCE"
+                },
+                {
+                    "movementsDetails":[
+                        {"dateTime":"2026-11-28T10:00:00","volume":"10.00 MB","desc":"Dati","amount":0}
+                    ],
+                    "reqCategory":"DATI"
+                }
+            ]
+        }"""
+        val acc = MovementAccumulator()
+        val meta = TimStreamParser.parseDatiPageInto(stream(page), "3330000000", "PROF16", acc)
+        assertEquals(1, meta.rawDetailCount)
+        assertEquals(1, acc.movements.size)
+        assertEquals("Dati", acc.movements[0].description)
+        assertEquals(0, acc.skipped)
+    }
 }

@@ -140,4 +140,43 @@ class SummaryBuilderTest {
         assertEquals(0.0, over.remainingPercent(), 1e-6)
         assertTrue(over.isOverLimit())
     }
+
+    @Test
+    fun chartPointsUsageSortHideZeroFuturePhaseAndCsvEscaping() {
+        val g = TimDefaults.BYTES_PER_GB
+        val byDate = mapOf(
+            d(2026, 11, 15) to DailyUsage(d(2026, 11, 15), 2L * g, 2L, "08:00", "09,00"),
+            d(2026, 11, 17) to DailyUsage(d(2026, 11, 17), 2L * g, 1L, "10\"00", "11:00"),
+        )
+        val summary = SummaryBuilder.buildPeriodSummaryFromMap(
+            startDate = d(2026, 11, 15),
+            endDate = d(2026, 11, 17),
+            limitGb = 600.0,
+            byDate = byDate,
+            today = d(2026, 11, 16),
+            lastSync = d(2026, 11, 16),
+        )
+        // Tie-break on peakDay keeps earliest day; USAGE_DESC tie-breaks by date descending.
+        assertEquals(d(2026, 11, 15), summary.peakDay?.day)
+
+        val usageSorted = SummaryBuilder.buildDailyRowItems(summary, d(2026, 11, 16), SortMode.USAGE_DESC, hideZeroDays = true)
+        assertEquals(listOf("2026-11-17", "2026-11-15"), usageSorted.map { it.isoDate })
+
+        val points = SummaryBuilder.buildChartPoints(summary, d(2026, 11, 16))
+        assertEquals(listOf("15", "16", "17"), points.map { it.dayNum })
+        assertEquals(listOf(false, true, false), points.map { it.isToday })
+        assertEquals(2.0, points[0].gb, 1e-6)
+        assertEquals(0.0, points[1].gb, 1e-6)
+
+        val csv = SummaryBuilder.renderPeriodCsv(summary.days)
+        assertTrue(csv.contains(",08:00,\"09,00\"\r\n"))
+        assertTrue(csv.contains(",\"10\"\"00\",11:00\r\n"))
+
+        val future = SummaryBuilder.buildPeriodSummaryFromMap(
+            d(2026, 12, 15), d(2027, 1, 14), 600.0, emptyMap(), d(2026, 11, 28), d(2026, 11, 28),
+        )
+        assertEquals(PeriodPhase.FUTURE, future.phase)
+        assertEquals(0, future.elapsedDays)
+        assertEquals(31, future.remainingDays)
+    }
 }
