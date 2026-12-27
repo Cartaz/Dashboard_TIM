@@ -169,56 +169,43 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val today = LocalDate.now()
         val session = sessionStore.loadSession()
         val hasSession = session.hasToken()
+        val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
         return try {
-            val simLines = storage.listSimLines()
-            val msisdn = current.settings.activeMsisdn
-                .ifEmpty { session.msisdn }
-                .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
-            val lastSyncAt = if (msisdn.isNotEmpty()) storage.lastSync(msisdn) else ""
-            val totalCount = if (msisdn.isNotEmpty()) storage.countMovements(msisdn) else 0L
-            val hasData = totalCount > 0L
-            val bounds = if (msisdn.isNotEmpty()) storage.dataDateBounds(msisdn) else (null to null)
-            val lastRenewal = if (msisdn.isNotEmpty()) {
-                storage.renewals(msisdn).firstOrNull()?.let { r ->
-                    val d = DateRanges.parseIsoDate(r.eventDate)?.let(DateRanges::formatDateIt).orEmpty()
-                    "$d · ${r.description}"
-                }.orEmpty()
-            } else {
-                ""
-            }
-            val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, bounds.second)
-            val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
-            val summary = if (msisdn.isNotEmpty()) {
-                storage.buildPeriodSummary(msisdn, current.startDate, current.endDate, limitGb, today, coveredTo)
-            } else {
-                SummaryBuilder.buildPeriodSummaryFromMap(
-                    current.startDate, current.endDate, limitGb, emptyMap(), today, null,
-                )
-            }
-            val rows = SummaryBuilder.buildDailyRowItems(summary, today, current.sortMode, current.hideZeroDays)
-            val chartPoints = SummaryBuilder.buildChartPoints(summary, today)
+            val dbSnap = storage.readDashboardSnapshot(
+                preferredMsisdn = current.settings.activeMsisdn,
+                sessionMsisdn = session.msisdn,
+                startDate = current.startDate,
+                endDate = current.endDate,
+                limitGb = limitGb,
+                today = today,
+            )
+            val lastRenewal = dbSnap.latestRenewal?.let { r ->
+                val d = DateRanges.parseIsoDate(r.eventDate)?.let(DateRanges::formatDateIt).orEmpty()
+                "$d · ${r.description}"
+            }.orEmpty()
+            val rows = SummaryBuilder.buildDailyRowItems(dbSnap.summary, today, current.sortMode, current.hideZeroDays)
+            val chartPoints = SummaryBuilder.buildChartPoints(dbSnap.summary, today)
             val selectedIso = if (rows.any { it.isoDate == current.selectedDayIso }) {
                 current.selectedDayIso
             } else {
                 ""
             }
             current.copy(
-                msisdn = msisdn,
-                simLines = simLines,
+                msisdn = dbSnap.msisdn,
+                simLines = dbSnap.simLines,
                 hasSession = hasSession,
-                hasData = hasData,
-                totalMovementsCount = totalCount,
-                dataBounds = bounds,
-                lastSyncAt = lastSyncAt,
+                hasData = dbSnap.totalMovementsCount > 0L,
+                totalMovementsCount = dbSnap.totalMovementsCount,
+                dataBounds = dbSnap.dataBounds,
+                lastSyncAt = dbSnap.lastSyncAt,
                 lastRenewalLabel = lastRenewal,
                 storageError = null,
-                summary = summary,
+                summary = dbSnap.summary,
                 rows = rows,
                 chartPoints = chartPoints,
                 selectedDayIso = selectedIso,
             )
         } catch (e: Exception) {
-            val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
             val emptySummary = SummaryBuilder.buildPeriodSummaryFromMap(
                 current.startDate, current.endDate, limitGb, emptyMap(), today, null,
             )

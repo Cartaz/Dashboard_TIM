@@ -61,6 +61,22 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
+    data class DashboardDbSnapshot(
+        val msisdn: String,
+        val simLines: List<SimLine>,
+        val lastSyncAt: String,
+        val totalMovementsCount: Long,
+        val dataBounds: Pair<LocalDate?, LocalDate?>,
+        val latestRenewal: RenewalEvent?,
+        val summary: PeriodSummary,
+    )
+
+    data class WidgetDbSnapshot(
+        val hasData: Boolean,
+        val lastSyncAt: String,
+        val summary: PeriodSummary,
+    )
+
     override fun upsertSimLines(lines: List<SimLine>) = withDb {
         val valid = lines.filter { it.msisdn.isNotEmpty() }
         if (valid.isEmpty()) return@withDb
@@ -68,7 +84,7 @@ class UsageStorage(context: Context) : StorageRepository {
         val db = writableDb()
         db.beginTransaction()
         try {
-            val stmt = db.compileStatement(
+            db.compileStatement(
                 """
                 INSERT INTO sim_lines (msisdn, status, line_type, active, updated_at)
                 VALUES (?, ?, ?, ?, ?)
@@ -78,25 +94,26 @@ class UsageStorage(context: Context) : StorageRepository {
                     active = excluded.active,
                     updated_at = excluded.updated_at
                 """.trimIndent(),
-            )
-            for (line in valid) {
-                stmt.clearBindings()
-                stmt.bindString(1, line.msisdn)
-                stmt.bindString(2, line.status)
-                stmt.bindString(3, line.lineType)
-                stmt.bindLong(4, if (line.active) 1L else 0L)
-                stmt.bindString(5, nowIso)
-                stmt.execute()
+            ).use { stmt ->
+                for (line in valid) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, line.msisdn)
+                    stmt.bindString(2, line.status)
+                    stmt.bindString(3, line.lineType)
+                    stmt.bindLong(4, if (line.active) 1L else 0L)
+                    stmt.bindString(5, nowIso)
+                    stmt.execute()
+                }
             }
-            stmt.close()
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
     }
 
-    fun listSimLines(): List<SimLine> = withDb {
-        val db = readableDb()
+    fun listSimLines(): List<SimLine> = withDb { listSimLinesLocked(readableDb()) }
+
+    private fun listSimLinesLocked(db: SQLiteDatabase): List<SimLine> {
         val result = mutableListOf<SimLine>()
         db.rawQuery(
             "SELECT msisdn, status, line_type, active FROM sim_lines ORDER BY active DESC, msisdn ASC",
@@ -123,7 +140,7 @@ class UsageStorage(context: Context) : StorageRepository {
                 }
             }
         }
-        result
+        return result
     }
 
     override fun upsertMovements(movements: List<DataMovement>) = withDb {
@@ -131,7 +148,7 @@ class UsageStorage(context: Context) : StorageRepository {
         val db = writableDb()
         db.beginTransaction()
         try {
-            val stmt = db.compileStatement(
+            db.compileStatement(
                 """
                 INSERT INTO data_movements (
                     msisdn, event_datetime, event_date, volume_raw,
@@ -147,21 +164,21 @@ class UsageStorage(context: Context) : StorageRepository {
                    OR amount != excluded.amount
                    OR source_profile != excluded.source_profile
                 """.trimIndent(),
-            )
-            for (m in movements) {
-                stmt.clearBindings()
-                stmt.bindString(1, m.msisdn)
-                stmt.bindString(2, m.eventDatetime)
-                stmt.bindString(3, m.eventDate)
-                stmt.bindString(4, m.volumeRaw)
-                stmt.bindLong(5, m.volumeBytes)
-                stmt.bindString(6, m.description)
-                stmt.bindDouble(7, m.amount)
-                stmt.bindLong(8, m.occurrenceIndex.toLong())
-                stmt.bindString(9, m.sourceProfile)
-                stmt.execute()
+            ).use { stmt ->
+                for (m in movements) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, m.msisdn)
+                    stmt.bindString(2, m.eventDatetime)
+                    stmt.bindString(3, m.eventDate)
+                    stmt.bindString(4, m.volumeRaw)
+                    stmt.bindLong(5, m.volumeBytes)
+                    stmt.bindString(6, m.description)
+                    stmt.bindDouble(7, m.amount)
+                    stmt.bindLong(8, m.occurrenceIndex.toLong())
+                    stmt.bindString(9, m.sourceProfile)
+                    stmt.execute()
+                }
             }
-            stmt.close()
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -173,24 +190,25 @@ class UsageStorage(context: Context) : StorageRepository {
         val db = writableDb()
         db.beginTransaction()
         try {
-            val stmt = db.compileStatement(
+            db.compileStatement(
                 """
                 INSERT INTO renewals (msisdn, event_datetime, event_date, description, amount)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(msisdn, event_datetime, description)
                 DO UPDATE SET amount = excluded.amount
+                WHERE amount != excluded.amount
                 """.trimIndent(),
-            )
-            for (r in renewals) {
-                stmt.clearBindings()
-                stmt.bindString(1, r.msisdn)
-                stmt.bindString(2, r.eventDatetime)
-                stmt.bindString(3, r.eventDate)
-                stmt.bindString(4, r.description)
-                stmt.bindDouble(5, r.amount)
-                stmt.execute()
+            ).use { stmt ->
+                for (r in renewals) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, r.msisdn)
+                    stmt.bindString(2, r.eventDatetime)
+                    stmt.bindString(3, r.eventDate)
+                    stmt.bindString(4, r.description)
+                    stmt.bindDouble(5, r.amount)
+                    stmt.execute()
+                }
             }
-            stmt.close()
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -224,6 +242,27 @@ class UsageStorage(context: Context) : StorageRepository {
         result
     }
 
+    private fun latestRenewalLocked(db: SQLiteDatabase, msisdn: String): RenewalEvent? =
+        db.rawQuery(
+            """
+            SELECT msisdn, event_datetime, event_date, description, amount
+            FROM renewals
+            WHERE msisdn = ?
+            ORDER BY event_datetime DESC
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(msisdn),
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return null
+            RenewalEvent(
+                msisdn = cursor.getString(0),
+                eventDatetime = cursor.getString(1),
+                eventDate = cursor.getString(2),
+                description = cursor.getString(3),
+                amount = cursor.getDouble(4),
+            )
+        }
+
     override fun setLastSync(msisdn: String, value: String): Unit =
         setMetadata("last_sync_at:$msisdn", value)
 
@@ -237,6 +276,27 @@ class UsageStorage(context: Context) : StorageRepository {
         Unit
     }
 
+    override fun setMetadataBatch(entries: Map<String, String>) = withDb {
+        if (entries.isEmpty()) return@withDb
+        val db = writableDb()
+        db.beginTransaction()
+        try {
+            db.compileStatement(
+                "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)",
+            ).use { stmt ->
+                for ((k, v) in entries) {
+                    stmt.clearBindings()
+                    stmt.bindString(1, k)
+                    stmt.bindString(2, v)
+                    stmt.execute()
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun getMetadata(key: String): String = withDb {
         val db = readableDb()
         db.rawQuery(
@@ -247,16 +307,23 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun lastSync(msisdn: String): String = withDb {
-        val db = readableDb()
+    override fun lastSync(msisdn: String): String = withDb { lastSyncLocked(readableDb(), msisdn) }
+
+    private fun lastSyncLocked(db: SQLiteDatabase, msisdn: String): String {
+        // Direct PK lookup first (99.9% hit); fall back to legacy single-line key only if absent.
         db.rawQuery(
+            "SELECT value FROM sync_metadata WHERE key = ?",
+            arrayOf("last_sync_at:$msisdn"),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) return cursor.getString(0) ?: ""
+        }
+        return db.rawQuery(
             """
             SELECT value FROM sync_metadata
-            WHERE key = 'last_sync_at:' || ?
-               OR (key = 'last_sync_at' AND NOT EXISTS (
-                   SELECT 1 FROM sync_metadata WHERE key LIKE 'last_sync_at:%'))
+            WHERE key = 'last_sync_at'
+              AND NOT EXISTS (SELECT 1 FROM sync_metadata WHERE key LIKE 'last_sync_at:%')
             """.trimIndent(),
-            arrayOf(msisdn),
+            null,
         ).use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) ?: "" else ""
         }
@@ -272,31 +339,23 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = withDb {
-        val db = readableDb()
-        db.rawQuery(
-            "SELECT MIN(event_date), MAX(event_date) FROM data_movements WHERE msisdn = ?",
-            arrayOf(msisdn),
-        ).use { cursor ->
-            if (cursor.moveToFirst()) {
-                val minS = if (cursor.isNull(0)) null else cursor.getString(0)
-                val maxS = if (cursor.isNull(1)) null else cursor.getString(1)
-                (minS?.let(DateRanges::parseIsoDate)) to (maxS?.let(DateRanges::parseIsoDate))
-            } else {
-                null to null
-            }
-        }
-    }
+    override fun hasMovements(msisdn: String): Boolean = withDb { hasMovementsLocked(readableDb(), msisdn) }
 
-    private fun queryDailyUsageMap(
+    private fun hasMovementsLocked(db: SQLiteDatabase, msisdn: String): Boolean =
+        db.rawQuery(
+            "SELECT 1 FROM data_movements WHERE msisdn = ? LIMIT 1",
+            arrayOf(msisdn),
+        ).use { it.moveToFirst() }
+
+    private fun queryDailyUsageMapLocked(
+        db: SQLiteDatabase,
         msisdn: String,
         startDate: LocalDate,
         endDate: LocalDate,
-    ): Map<LocalDate, DailyUsage> = withDb {
-        if (endDate.isBefore(startDate) || msisdn.isEmpty()) return@withDb emptyMap()
+    ): Map<LocalDate, DailyUsage> {
+        if (endDate.isBefore(startDate) || msisdn.isEmpty()) return emptyMap()
         val startIso = DateRanges.formatDateIso(startDate)
         val endIso = DateRanges.formatDateIso(endDate)
-        val db = readableDb()
         val byDate = LinkedHashMap<LocalDate, DailyUsage>()
         db.rawQuery(
             """
@@ -331,25 +390,127 @@ class UsageStorage(context: Context) : StorageRepository {
                 )
             }
         }
-        byDate
+        return byDate
     }
 
-    fun buildPeriodSummary(
-        msisdn: String,
+    /**
+     * Reads all dashboard state under a single [dbLock] acquisition, using O(log N) scalar B-tree
+     * seeks for MIN/MAX bounds, `LIMIT 1` for the latest renewal, and skipping daily aggregation
+     * when the line has no movements.
+     */
+    fun readDashboardSnapshot(
+        preferredMsisdn: String,
+        sessionMsisdn: String,
         startDate: LocalDate,
         endDate: LocalDate,
         limitGb: Double,
         today: LocalDate,
-        lastSync: LocalDate?,
-    ): PeriodSummary {
-        val byDate = queryDailyUsageMap(msisdn, startDate, endDate)
-        return SummaryBuilder.buildPeriodSummaryFromMap(
+    ): DashboardDbSnapshot = withDb {
+        val db = readableDb()
+        val simLines = listSimLinesLocked(db)
+        val msisdn = preferredMsisdn
+            .ifEmpty { sessionMsisdn }
+            .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
+        if (msisdn.isEmpty()) {
+            return@withDb DashboardDbSnapshot(
+                msisdn = "",
+                simLines = simLines,
+                lastSyncAt = "",
+                totalMovementsCount = 0L,
+                dataBounds = null to null,
+                latestRenewal = null,
+                summary = SummaryBuilder.buildPeriodSummaryFromMap(
+                    startDate, endDate, limitGb, emptyMap(), today, null,
+                ),
+            )
+        }
+
+        val lastSyncAt = lastSyncLocked(db, msisdn)
+        var totalCount = 0L
+        var minDate: LocalDate? = null
+        var maxDate: LocalDate? = null
+        // Separate scalar MIN/MAX let SQLite use O(log N) index endpoint seeks instead of scanning all rows.
+        db.rawQuery(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM data_movements WHERE msisdn = ?),
+                (SELECT MIN(event_date) FROM data_movements WHERE msisdn = ?),
+                (SELECT MAX(event_date) FROM data_movements WHERE msisdn = ?)
+            """.trimIndent(),
+            arrayOf(msisdn, msisdn, msisdn),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                totalCount = cursor.getLong(0).coerceAtLeast(0L)
+                minDate = if (cursor.isNull(1)) null else DateRanges.parseIsoDate(cursor.getString(1))
+                maxDate = if (cursor.isNull(2)) null else DateRanges.parseIsoDate(cursor.getString(2))
+            }
+        }
+
+        val latestRenewal = latestRenewalLocked(db, msisdn)
+        val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, maxDate)
+        val byDate = if (totalCount > 0L) {
+            queryDailyUsageMapLocked(db, msisdn, startDate, endDate)
+        } else {
+            emptyMap()
+        }
+        val summary = SummaryBuilder.buildPeriodSummaryFromMap(
             startDate = startDate,
             endDate = endDate,
             limitGb = limitGb,
             byDate = byDate,
             today = today,
-            lastSync = lastSync,
+            lastSync = coveredTo,
+        )
+        DashboardDbSnapshot(
+            msisdn = msisdn,
+            simLines = simLines,
+            lastSyncAt = lastSyncAt,
+            totalMovementsCount = totalCount,
+            dataBounds = minDate to maxDate,
+            latestRenewal = latestRenewal,
+            summary = summary,
+        )
+    }
+
+    /**
+     * Reads all widget cycle data under a single [dbLock] acquisition using a single O(log N)
+     * `MAX(event_date)` B-tree seek (no full-table `COUNT(*)` scan).
+     */
+    fun readWidgetCycleSnapshot(
+        msisdn: String,
+        startDate: LocalDate,
+        endDate: LocalDate,
+        limitGb: Double,
+        today: LocalDate,
+    ): WidgetDbSnapshot = withDb {
+        val db = readableDb()
+        val lastSyncAt = lastSyncLocked(db, msisdn)
+        val maxDateRaw: String? = db.rawQuery(
+            "SELECT MAX(event_date) FROM data_movements WHERE msisdn = ?",
+            arrayOf(msisdn),
+        ).use { cursor ->
+            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
+        }
+        val hasData = maxDateRaw != null || hasMovementsLocked(db, msisdn)
+        val maxDate = maxDateRaw?.let(DateRanges::parseIsoDate)
+        val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, maxDate)
+        val byDate = if (maxDateRaw != null) {
+            queryDailyUsageMapLocked(db, msisdn, startDate, endDate)
+        } else {
+            emptyMap()
+        }
+        val summary = SummaryBuilder.buildPeriodSummaryFromMap(
+            startDate = startDate,
+            endDate = endDate,
+            limitGb = limitGb,
+            byDate = byDate,
+            today = today,
+            lastSync = coveredTo,
+        )
+        WidgetDbSnapshot(
+            hasData = hasData,
+            lastSyncAt = lastSyncAt,
+            summary = summary,
         )
     }
 

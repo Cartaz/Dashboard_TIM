@@ -177,7 +177,7 @@ object SyncService {
         val thisMonth = now.format(MONTH_YEAR_FMT)
 
         fun selectProfiles(msisdn: String): Triple<List<String>, List<String>, Boolean> {
-            val hasExisting = storage.countMovements(msisdn) > 0L
+            val hasExisting = storage.hasMovements(msisdn)
             val lastSyncVal = storage.lastSync(msisdn)
             val syncedThisMonth = lastSyncVal.length >= 10 && lastSyncVal.substring(3, 10) == thisMonth
             // Closed months only need downloading once per month, and only once they really
@@ -352,13 +352,15 @@ object SyncService {
         }
         val renewal = RenewalDetection.detectRenewalDay(storage.renewals(msisdn))
 
+        val metadataUpdates = LinkedHashMap<String, String>(3)
         if (savedProf16Sig != null) {
-            storage.setMetadata("prof16_sig:$msisdn", savedProf16Sig)
+            metadataUpdates["prof16_sig:$msisdn"] = savedProf16Sig
         }
         if (!historySkipped && profiles.containsAll(listOf("PROF17", "PROF18"))) {
-            storage.setMetadata(historyKey(msisdn), now.format(MONTH_YEAR_FMT))
+            metadataUpdates[historyKey(msisdn)] = now.format(MONTH_YEAR_FMT)
         }
-        storage.setLastSync(msisdn, now.format(LAST_SYNC_FMT))
+        metadataUpdates["last_sync_at:$msisdn"] = now.format(LAST_SYNC_FMT)
+        storage.setMetadataBatch(metadataUpdates)
 
         return SyncResult(
             msisdn = msisdn,

@@ -14,7 +14,11 @@ interface StorageRepository {
     fun lastSync(msisdn: String): String
     fun getMetadata(key: String): String
     fun setMetadata(key: String, value: String)
+    fun setMetadataBatch(entries: Map<String, String>) {
+        entries.forEach { (k, v) -> setMetadata(k, v) }
+    }
     fun countMovements(msisdn: String): Long
+    fun hasMovements(msisdn: String): Boolean = countMovements(msisdn) > 0L
 }
 
 interface SessionRepository {

@@ -34,7 +34,6 @@ data class WidgetSnapshot(
         fun load(context: Context): WidgetSnapshot {
             val app = context.applicationContext as DashboardTimApplication
             val settings = app.settingsStore.load()
-            val session = app.sessionStore.loadSession()
             val storage = app.storage
             val status = app.widgetStatusStore
 
@@ -42,42 +41,26 @@ data class WidgetSnapshot(
             val (startDate, endDate) = DateRanges.billingCycleForDate(today, settings.renewalDay, 0)
             val cycleLabel = DateRanges.formatRangeShortIt(startDate, endDate)
 
-            val simLines = runCatching { storage.listSimLines() }.getOrDefault(emptyList())
+            // Lazy fallback avoids KeyStore/session lookup and sim_lines query when activeMsisdn is configured.
             val msisdn = settings.activeMsisdn
-                .ifEmpty { session.msisdn }
-                .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
+                .ifEmpty { app.sessionStore.loadSession().msisdn }
+                .ifEmpty { runCatching { storage.listSimLines().firstOrNull()?.msisdn.orEmpty() }.getOrDefault("") }
 
-            val totalCount = if (msisdn.isNotEmpty()) {
-                runCatching { storage.countMovements(msisdn) }.getOrDefault(0L)
-            } else {
-                0L
-            }
-            val hasData = totalCount > 0L
-            val lastSyncAt = if (msisdn.isNotEmpty()) {
-                runCatching { storage.lastSync(msisdn) }.getOrDefault("")
-            } else {
-                ""
-            }
-            val bounds = if (msisdn.isNotEmpty()) {
-                runCatching { storage.dataDateBounds(msisdn) }.getOrDefault(null to null)
-            } else {
-                null to null
-            }
-
-            val coveredTo = SummaryBuilder.computeCoveredTo(lastSyncAt, bounds.second)
-
-            val summary = msisdn.takeIf { it.isNotEmpty() }?.let {
+            val dbSnap = msisdn.takeIf { it.isNotEmpty() }?.let {
                 runCatching {
-                    storage.buildPeriodSummary(
+                    storage.readWidgetCycleSnapshot(
                         msisdn = it,
                         startDate = startDate,
                         endDate = endDate,
                         limitGb = settings.monthlyLimitGb,
                         today = today,
-                        lastSync = coveredTo,
                     )
                 }.getOrNull()
-            } ?: SummaryBuilder.buildPeriodSummaryFromMap(
+            }
+
+            val hasData = dbSnap?.hasData ?: false
+            val lastSyncAt = dbSnap?.lastSyncAt.orEmpty()
+            val summary = dbSnap?.summary ?: SummaryBuilder.buildPeriodSummaryFromMap(
                 startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
             )
 
