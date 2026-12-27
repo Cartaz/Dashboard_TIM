@@ -2,16 +2,12 @@ package it.cartaz.dashboardtim.data
 
 import it.cartaz.dashboardtim.core.AggrDatiInfo
 import it.cartaz.dashboardtim.core.AppSettings
-import it.cartaz.dashboardtim.core.DailyUsage
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DataMovement
-import it.cartaz.dashboardtim.core.DateRanges
-import it.cartaz.dashboardtim.core.PeriodSummary
 import it.cartaz.dashboardtim.core.RenewalDetection
 import it.cartaz.dashboardtim.core.RenewalEvent
 import it.cartaz.dashboardtim.core.SavedSession
 import it.cartaz.dashboardtim.core.SimLine
-import it.cartaz.dashboardtim.core.SummaryBuilder
 import it.cartaz.dashboardtim.core.SyncResult
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
@@ -27,7 +23,6 @@ import org.junit.Test
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
@@ -106,8 +101,6 @@ class SyncServiceTest {
             lines.forEach { this.lines[it.msisdn] = it }
         }
 
-        override fun listSimLines(): List<SimLine> = synchronized(this) { lines.values.toList() }
-
         override fun upsertMovements(movements: List<DataMovement>) = synchronized(this) {
             for (m in movements) {
                 val k = "${m.msisdn}|${m.eventDatetime}|${m.volumeRaw}|${m.description}|${m.occurrenceIndex}"
@@ -147,41 +140,13 @@ class SyncServiceTest {
         override fun countMovements(msisdn: String): Long = synchronized(this) {
             movements.values.count { it.msisdn == msisdn }.toLong()
         }
-
-        override fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = synchronized(this) {
-            val dates = movements.values
-                .filter { it.msisdn == msisdn }
-                .mapNotNull { DateRanges.parseIsoDate(it.eventDate) }
-            dates.minOrNull() to dates.maxOrNull()
-        }
-
-        override fun queryDailyUsageMap(
-            msisdn: String,
-            startDate: LocalDate,
-            endDate: LocalDate,
-        ): Map<LocalDate, DailyUsage> = emptyMap()
-
-        override fun buildPeriodSummary(
-            msisdn: String,
-            startDate: LocalDate,
-            endDate: LocalDate,
-            limitGb: Double,
-            today: LocalDate,
-            lastSync: LocalDate?,
-        ): PeriodSummary = SummaryBuilder.buildPeriodSummaryFromMap(
-            startDate, endDate, limitGb, emptyMap(), today, lastSync,
-        )
-
-        override fun clearAllData() = synchronized(this) {
-            lines.clear(); movements.clear(); renewals.clear(); metadata.clear()
-        }
     }
 
     private class InMemorySession : SessionRepository {
         @Volatile var session = SavedSession()
         override fun loadSession(): SavedSession = session
         override fun saveSession(session: SavedSession) { this.session = session }
-        override fun clearSession() { session = SavedSession() }
+        fun clearSession() { session = SavedSession() }
     }
 
     private data class RouteSpec(

@@ -95,7 +95,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun listSimLines(): List<SimLine> = withDb {
+    fun listSimLines(): List<SimLine> = withDb {
         val db = readableDb()
         val result = mutableListOf<SimLine>()
         db.rawQuery(
@@ -272,7 +272,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = withDb {
+    fun dataDateBounds(msisdn: String): Pair<LocalDate?, LocalDate?> = withDb {
         val db = readableDb()
         db.rawQuery(
             "SELECT MIN(event_date), MAX(event_date) FROM data_movements WHERE msisdn = ?",
@@ -288,7 +288,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun queryDailyUsageMap(
+    private fun queryDailyUsageMap(
         msisdn: String,
         startDate: LocalDate,
         endDate: LocalDate,
@@ -334,7 +334,7 @@ class UsageStorage(context: Context) : StorageRepository {
         byDate
     }
 
-    override fun buildPeriodSummary(
+    fun buildPeriodSummary(
         msisdn: String,
         startDate: LocalDate,
         endDate: LocalDate,
@@ -446,7 +446,7 @@ class UsageStorage(context: Context) : StorageRepository {
         file
     }
 
-    override fun clearAllData() = withDb {
+    fun clearAllData() = withDb {
         val db = writableDb()
         db.beginTransaction()
         try {

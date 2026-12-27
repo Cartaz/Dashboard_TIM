@@ -54,7 +54,7 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         }
     }
 
-    override fun clearSession() {
+    fun clearSession() {
         runCatching { sessionFile.delete() }
         runCatching {
             val cm = CookieManager.getInstance()
