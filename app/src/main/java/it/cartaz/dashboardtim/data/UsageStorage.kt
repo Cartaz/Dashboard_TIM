@@ -17,6 +17,8 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.withLock
 
 /**
  * Local SQLite archive with exact schema parity to the Linux desktop `usage.db`,
@@ -25,16 +27,46 @@ import java.util.concurrent.atomic.AtomicLong
 class UsageStorage(context: Context) : StorageRepository {
 
     private val appContext = context.applicationContext
-    private val dbLock = Any()
+    // WAL concurrency: reads & WAL non-exclusive writes share readLock (writers serialize on writeMutex
+    // with beginTransactionNonExclusive so SQLite readers never block on background syncs);
+    // backup/import/clear acquire exclusive writeLock so helper swaps & API 26-28 checkpoints are atomic.
+    private val rwLock = ReentrantReadWriteLock()
+    private val writeMutex = Any()
     private var helper: DbHelper = DbHelper(appContext)
+    // Seqlock counter: even = stable, odd = WAL commit in flight. Guarantees readers never observe
+    // torn multi-query snapshots or poison cachedArchiveMeta across concurrent commits.
     private val dataVersionCounter = AtomicLong(0L)
+    @Volatile
     private var cachedArchiveMeta: ArchiveMeta? = null
 
     fun dataVersion(): Long = dataVersionCounter.get()
 
-    private fun invalidateArchiveMetaLocked() {
+    private fun invalidateArchiveMetaExclusiveLocked() {
         cachedArchiveMeta = null
-        dataVersionCounter.incrementAndGet()
+        dataVersionCounter.addAndGet(2L)
+    }
+
+    private inline fun runNonExclusiveWriteTx(db: SQLiteDatabase, block: () -> Unit) {
+        db.beginTransactionNonExclusive()
+        var succeeded = false
+        try {
+            block()
+            db.setTransactionSuccessful()
+            succeeded = true
+        } finally {
+            if (succeeded) {
+                dataVersionCounter.incrementAndGet()
+                cachedArchiveMeta = null
+                try {
+                    db.endTransaction()
+                } finally {
+                    cachedArchiveMeta = null
+                    dataVersionCounter.incrementAndGet()
+                }
+            } else {
+                db.endTransaction()
+            }
+        }
     }
 
     private data class ArchiveMeta(
@@ -97,7 +129,29 @@ class UsageStorage(context: Context) : StorageRepository {
     private fun writableDb(): SQLiteDatabase = helper.writableDatabase
     private fun readableDb(): SQLiteDatabase = helper.readableDatabase
 
-    private inline fun <T> withDb(block: () -> T): T = synchronized(dbLock) {
+    private inline fun <T> withReadDb(block: () -> T): T = rwLock.readLock().withLock {
+        try {
+            block()
+        } catch (e: DashboardError) {
+            throw e
+        } catch (e: Exception) {
+            throw DashboardError.Storage(e.message ?: "Errore database SQLite.")
+        }
+    }
+
+    private inline fun <T> withWriteDb(block: () -> T): T = rwLock.readLock().withLock {
+        synchronized(writeMutex) {
+            try {
+                block()
+            } catch (e: DashboardError) {
+                throw e
+            } catch (e: Exception) {
+                throw DashboardError.Storage(e.message ?: "Errore database SQLite.")
+            }
+        }
+    }
+
+    private inline fun <T> withExclusiveDb(block: () -> T): T = rwLock.writeLock().withLock {
         try {
             block()
         } catch (e: DashboardError) {
@@ -123,13 +177,12 @@ class UsageStorage(context: Context) : StorageRepository {
         val summary: PeriodSummary,
     )
 
-    override fun upsertSimLines(lines: List<SimLine>) = withDb {
+    override fun upsertSimLines(lines: List<SimLine>) = withWriteDb {
         val valid = lines.filter { it.msisdn.isNotEmpty() }
-        if (valid.isEmpty()) return@withDb
+        if (valid.isEmpty()) return@withWriteDb
         val nowIso = LocalDateTime.now().format(ISO_DT_FMT)
         val db = writableDb()
-        db.beginTransaction()
-        try {
+        runNonExclusiveWriteTx(db) {
             db.compileStatement(
                 """
                 INSERT INTO sim_lines (msisdn, status, line_type, active, updated_at)
@@ -154,14 +207,10 @@ class UsageStorage(context: Context) : StorageRepository {
                     stmt.execute()
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
-        invalidateArchiveMetaLocked()
     }
 
-    fun listSimLines(): List<SimLine> = withDb { listSimLinesLocked(readableDb()) }
+    fun listSimLines(): List<SimLine> = withReadDb { listSimLinesLocked(readableDb()) }
 
     private fun listSimLinesLocked(db: SQLiteDatabase): List<SimLine> {
         val result = mutableListOf<SimLine>()
@@ -210,8 +259,8 @@ class UsageStorage(context: Context) : StorageRepository {
         val hashB: Long,
     )
 
-    override fun upsertMovements(movements: List<DataMovement>) = withDb {
-        if (movements.isEmpty()) return@withDb
+    override fun upsertMovements(movements: List<DataMovement>) = withWriteDb {
+        if (movements.isEmpty()) return@withWriteDb
         val grouped = LinkedHashMap<DayKey, ArrayList<DataMovement>>()
         val boundsByMsisdn = LinkedHashMap<String, Array<String>>(2)
         for (m in movements) {
@@ -226,7 +275,8 @@ class UsageStorage(context: Context) : StorageRepository {
         }
 
         val db = writableDb()
-        // 1 range query per MSISDN instead of N per-day queries.
+        // 1 range query per MSISDN instead of N per-day queries (serialized under writeMutex so
+        // no concurrent writer can modify the DB before the non-exclusive transaction below).
         val existingByDay = HashMap<DayKey, ExistingDayDigest>(grouped.size * 2)
         for ((msisdn, bounds) in boundsByMsisdn) {
             readExistingDayDigestsInRangeLocked(db, msisdn, bounds[0], bounds[1], existingByDay)
@@ -271,10 +321,9 @@ class UsageStorage(context: Context) : StorageRepository {
             )
             totalDirtyRows += rows.size
         }
-        if (dirtyDays.isEmpty()) return@withDb
+        if (dirtyDays.isEmpty()) return@withWriteDb
 
-        db.beginTransaction()
-        try {
+        runNonExclusiveWriteTx(db) {
             // Fixed batch sizes (50 + 1) avoid thrashing Android's 25-entry prepared statement cache
             // while cutting VDBE executions & JNI execute() crossings up to 50x on bulk syncs.
             val chunkStmt = if (totalDirtyRows >= UPSERT_BATCH_SIZE) {
@@ -346,11 +395,7 @@ class UsageStorage(context: Context) : StorageRepository {
                     }
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
-        invalidateArchiveMetaLocked()
     }
 
     private fun bindSingleMovement(stmt: android.database.sqlite.SQLiteStatement, m: DataMovement) {
@@ -459,11 +504,10 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun upsertRenewals(renewals: List<RenewalEvent>) = withDb {
-        if (renewals.isEmpty()) return@withDb
+    override fun upsertRenewals(renewals: List<RenewalEvent>) = withWriteDb {
+        if (renewals.isEmpty()) return@withWriteDb
         val db = writableDb()
-        db.beginTransaction()
-        try {
+        runNonExclusiveWriteTx(db) {
             db.compileStatement(
                 """
                 INSERT INTO renewals (msisdn, event_datetime, event_date, description, amount)
@@ -483,14 +527,10 @@ class UsageStorage(context: Context) : StorageRepository {
                     stmt.execute()
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
-        invalidateArchiveMetaLocked()
     }
 
-    override fun renewals(msisdn: String): List<RenewalEvent> = withDb {
+    override fun renewals(msisdn: String): List<RenewalEvent> = withReadDb {
         val db = readableDb()
         val result = mutableListOf<RenewalEvent>()
         db.rawQuery(
@@ -541,22 +581,27 @@ class UsageStorage(context: Context) : StorageRepository {
     override fun setLastSync(msisdn: String, value: String): Unit =
         setMetadata("last_sync_at:$msisdn", value)
 
-    override fun setMetadata(key: String, value: String): Unit = withDb {
+    override fun setMetadata(key: String, value: String): Unit = withWriteDb {
         val db = writableDb()
         val cv = ContentValues().apply {
             put("key", key)
             put("value", value)
         }
-        db.insertWithOnConflict("sync_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
-        invalidateArchiveMetaLocked()
+        dataVersionCounter.incrementAndGet()
+        cachedArchiveMeta = null
+        try {
+            db.insertWithOnConflict("sync_metadata", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        } finally {
+            cachedArchiveMeta = null
+            dataVersionCounter.incrementAndGet()
+        }
         Unit
     }
 
-    override fun setMetadataBatch(entries: Map<String, String>) = withDb {
-        if (entries.isEmpty()) return@withDb
+    override fun setMetadataBatch(entries: Map<String, String>) = withWriteDb {
+        if (entries.isEmpty()) return@withWriteDb
         val db = writableDb()
-        db.beginTransaction()
-        try {
+        runNonExclusiveWriteTx(db) {
             db.compileStatement(
                 "INSERT OR REPLACE INTO sync_metadata (key, value) VALUES (?, ?)",
             ).use { stmt ->
@@ -567,14 +612,10 @@ class UsageStorage(context: Context) : StorageRepository {
                     stmt.execute()
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
-        invalidateArchiveMetaLocked()
     }
 
-    override fun getMetadata(key: String): String = withDb {
+    override fun getMetadata(key: String): String = withReadDb {
         val db = readableDb()
         db.rawQuery(
             "SELECT value FROM sync_metadata WHERE key = ?",
@@ -584,7 +625,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun lastSync(msisdn: String): String = withDb { lastSyncLocked(readableDb(), msisdn) }
+    override fun lastSync(msisdn: String): String = withReadDb { lastSyncLocked(readableDb(), msisdn) }
 
     private fun lastSyncLocked(db: SQLiteDatabase, msisdn: String): String {
         // Direct PK lookup first (99.9% hit); fall back to legacy single-line key only if absent.
@@ -606,7 +647,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun countMovements(msisdn: String): Long = withDb {
+    override fun countMovements(msisdn: String): Long = withReadDb {
         val db = readableDb()
         db.rawQuery(
             "SELECT COALESCE(SUM(block_count), 0) FROM daily_usage_summary WHERE msisdn = ?",
@@ -616,7 +657,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    override fun hasMovements(msisdn: String): Boolean = withDb { hasMovementsLocked(readableDb(), msisdn) }
+    override fun hasMovements(msisdn: String): Boolean = withReadDb { hasMovementsLocked(readableDb(), msisdn) }
 
     private fun hasMovementsLocked(db: SQLiteDatabase, msisdn: String): Boolean =
         db.rawQuery(
@@ -665,9 +706,9 @@ class UsageStorage(context: Context) : StorageRepository {
     }
 
     /**
-     * Reads all dashboard state under a single [dbLock] acquisition, using O(log N) scalar B-tree
-     * seeks for MIN/MAX bounds, `LIMIT 1` for the latest renewal, and skipping daily aggregation
-     * when the line has no movements.
+     * Reads all dashboard state under a shared WAL read lock with seqlock validation so reads run
+     * concurrently with background sync writes without ever returning a torn snapshot or poisoning
+     * [cachedArchiveMeta]. Falls back to [writeMutex] only if 3 consecutive attempts straddle commits.
      */
     fun readDashboardSnapshot(
         preferredMsisdn: String,
@@ -676,16 +717,41 @@ class UsageStorage(context: Context) : StorageRepository {
         endDate: LocalDate,
         limitGb: Double,
         today: LocalDate,
-    ): DashboardDbSnapshot = withDb {
+    ): DashboardDbSnapshot = withReadDb {
+        repeat(3) {
+            val v1 = dataVersionCounter.get()
+            if ((v1 and 1L) == 0L) {
+                val snap = readDashboardSnapshotOnce(
+                    preferredMsisdn, sessionMsisdn, startDate, endDate, limitGb, today, v1,
+                )
+                if (dataVersionCounter.get() == v1) return@withReadDb snap
+            }
+            Thread.yield()
+        }
+        synchronized(writeMutex) {
+            readDashboardSnapshotOnce(
+                preferredMsisdn, sessionMsisdn, startDate, endDate, limitGb, today, dataVersionCounter.get(),
+            )
+        }
+    }
+
+    private fun readDashboardSnapshotOnce(
+        preferredMsisdn: String,
+        sessionMsisdn: String,
+        startDate: LocalDate,
+        endDate: LocalDate,
+        limitGb: Double,
+        today: LocalDate,
+        currentVersion: Long,
+    ): DashboardDbSnapshot {
         val db = readableDb()
-        val currentVersion = dataVersionCounter.get()
         val cached = cachedArchiveMeta?.takeIf { it.version == currentVersion }
         val simLines = cached?.simLines ?: listSimLinesLocked(db)
         val msisdn = preferredMsisdn
             .ifEmpty { sessionMsisdn }
             .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
         if (msisdn.isEmpty()) {
-            cachedArchiveMeta = ArchiveMeta(
+            val emptyMeta = ArchiveMeta(
                 version = currentVersion,
                 simLines = simLines,
                 msisdn = "",
@@ -695,7 +761,10 @@ class UsageStorage(context: Context) : StorageRepository {
                 maxDate = null,
                 latestRenewal = null,
             )
-            return@withDb DashboardDbSnapshot(
+            if ((currentVersion and 1L) == 0L && dataVersionCounter.get() == currentVersion) {
+                cachedArchiveMeta = emptyMeta
+            }
+            return DashboardDbSnapshot(
                 msisdn = "",
                 simLines = simLines,
                 lastSyncAt = "",
@@ -740,7 +809,11 @@ class UsageStorage(context: Context) : StorageRepository {
                 minDate = minDate,
                 maxDate = maxDate,
                 latestRenewal = latestRenewal,
-            ).also { cachedArchiveMeta = it }
+            ).also { built ->
+                if ((currentVersion and 1L) == 0L && dataVersionCounter.get() == currentVersion) {
+                    cachedArchiveMeta = built
+                }
+            }
         }
 
         val coveredTo = SummaryBuilder.computeCoveredTo(meta.lastSyncAt, meta.maxDate)
@@ -757,7 +830,7 @@ class UsageStorage(context: Context) : StorageRepository {
             today = today,
             lastSync = coveredTo,
         )
-        DashboardDbSnapshot(
+        return DashboardDbSnapshot(
             msisdn = msisdn,
             simLines = meta.simLines,
             lastSyncAt = meta.lastSyncAt,
@@ -769,8 +842,8 @@ class UsageStorage(context: Context) : StorageRepository {
     }
 
     /**
-     * Reads all widget cycle data under a single [dbLock] acquisition using a single O(log N)
-     * `MAX(event_date)` B-tree seek (no full-table `COUNT(*)` scan).
+     * Reads all widget cycle data under a shared WAL read lock with seqlock validation using
+     * an O(log N) `MAX(event_date)` B-tree seek on `daily_usage_summary`.
      */
     fun readWidgetCycleSnapshot(
         msisdn: String,
@@ -778,7 +851,27 @@ class UsageStorage(context: Context) : StorageRepository {
         endDate: LocalDate,
         limitGb: Double,
         today: LocalDate,
-    ): WidgetDbSnapshot = withDb {
+    ): WidgetDbSnapshot = withReadDb {
+        repeat(3) {
+            val v1 = dataVersionCounter.get()
+            if ((v1 and 1L) == 0L) {
+                val snap = readWidgetCycleSnapshotOnce(msisdn, startDate, endDate, limitGb, today)
+                if (dataVersionCounter.get() == v1) return@withReadDb snap
+            }
+            Thread.yield()
+        }
+        synchronized(writeMutex) {
+            readWidgetCycleSnapshotOnce(msisdn, startDate, endDate, limitGb, today)
+        }
+    }
+
+    private fun readWidgetCycleSnapshotOnce(
+        msisdn: String,
+        startDate: LocalDate,
+        endDate: LocalDate,
+        limitGb: Double,
+        today: LocalDate,
+    ): WidgetDbSnapshot {
         val db = readableDb()
         val lastSyncAt = lastSyncLocked(db, msisdn)
         val maxDateRaw: String? = db.rawQuery(
@@ -803,7 +896,7 @@ class UsageStorage(context: Context) : StorageRepository {
             today = today,
             lastSync = coveredTo,
         )
-        WidgetDbSnapshot(
+        return WidgetDbSnapshot(
             hasData = hasData,
             lastSyncAt = lastSyncAt,
             summary = summary,
@@ -811,7 +904,7 @@ class UsageStorage(context: Context) : StorageRepository {
     }
 
     /** Writes a consistent standalone copy of the SQLite archive (compatible with Linux desktop `usage.db`). */
-    fun backupTo(destFile: File) = withDb {
+    fun backupTo(destFile: File) = withExclusiveDb {
         if (destFile.exists()) destFile.delete()
         val db = writableDb()
         try {
@@ -826,7 +919,7 @@ class UsageStorage(context: Context) : StorageRepository {
     /**
      * Imports a desktop or previously exported `usage.db` archive after verifying its schema.
      */
-    fun importFrom(sourceFile: File) = withDb {
+    fun importFrom(sourceFile: File) = withExclusiveDb {
         if (!sourceFile.isFile || sourceFile.length() == 0L) {
             throw DashboardError.Storage("Il file selezionato è vuoto o non valido.")
         }
@@ -880,14 +973,14 @@ class UsageStorage(context: Context) : StorageRepository {
             val importedDb = helper.writableDatabase
             createSchema(importedDb)
             rebuildDailyUsageSummaryLocked(importedDb)
-            invalidateArchiveMetaLocked()
+            invalidateArchiveMetaExclusiveLocked()
         } catch (e: Exception) {
             runCatching { helper.close() }
             File("${dbFile.absolutePath}-wal").delete()
             File("${dbFile.absolutePath}-shm").delete()
             backup.copyTo(dbFile, overwrite = true)
             helper = DbHelper(appContext)
-            invalidateArchiveMetaLocked()
+            invalidateArchiveMetaExclusiveLocked()
             throw DashboardError.Storage("Import non riuscito, archivio precedente ripristinato: ${e.message}")
         }
     }
@@ -896,7 +989,7 @@ class UsageStorage(context: Context) : StorageRepository {
      * Writes a timestamped copy of the archive into `files/backups` and keeps only the most
      * recent [MAX_BACKUPS] copies with the same [prefix].
      */
-    fun backupToDir(prefix: String): File = withDb {
+    fun backupToDir(prefix: String): File = withExclusiveDb {
         val dir = File(appContext.filesDir, "backups").apply { mkdirs() }
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
         val file = File(dir, "$prefix-$stamp.db")
@@ -908,7 +1001,7 @@ class UsageStorage(context: Context) : StorageRepository {
         file
     }
 
-    fun clearAllData() = withDb {
+    fun clearAllData() = withExclusiveDb {
         val db = writableDb()
         db.beginTransaction()
         try {
@@ -921,7 +1014,7 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
-        invalidateArchiveMetaLocked()
+        invalidateArchiveMetaExclusiveLocked()
     }
 
     companion object {
