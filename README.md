@@ -16,17 +16,19 @@ App Android nativa (**Kotlin + Jetpack Compose + Home Screen Widget**) per tener
   - Se il refresh token è scaduto prova il rinnovo SSO in background; la schermata di accesso compare solo quando MyTIM richiede davvero le credenziali ("Ricordami" viene spuntato automaticamente).
 - **Sincronizzazione automatica in background (`WorkManager`)**:
   - Aggiorna consumi e widget automaticamente (ogni 3, 6, 12 o 24 ore, configurabile).
-- **Archivio SQLite locale** (`usage.db`): backup, ripristino ed export CSV dalle impostazioni (compatibile con i database della vecchia versione desktop).
+- **Archivio SQLite locale** (`usage.db`): backup e ripristino dalle impostazioni (compatibile con i database della vecchia versione desktop); export CSV dall'header della dashboard.
 - **Interfaccia Dark Neumorphism** edge-to-edge a 120Hz con tutti i preset (`Ciclo attivo`, `Ciclo prec.`, `Ultimi 30 gg`, `Mese corr.`, `Mese scorso`, intervallo personalizzato `Dal – Al`), grafico giornaliero interattivo, filtro/ordinamento ed export CSV.
 
 ## Build e installazione
+
+Richiede **JDK 17+** (consigliato JDK 17–21) e Android SDK (API 35).
 
 ```bash
 ./gradlew testDebugUnitTest
 ./gradlew assembleRelease
 ```
 
-L'APK pronto da installare viene generato in:
+L'APK pronto da installare viene generato in (`assembleRelease` firma di default con il debug keystore per sideload personale):
 - `app/build/outputs/apk/release/app-release.apk`
 - `app/build/outputs/apk/debug/app-debug.apk`
 

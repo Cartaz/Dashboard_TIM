@@ -238,26 +238,17 @@ data class AppSettings(
                 Json.parseToJsonElement(raw) as? JsonObject
             }.getOrNull() ?: return AppSettings()
 
-            var s = AppSettings()
-            (obj["monthly_limit_gb"] as? JsonPrimitive)?.doubleOrNull?.let {
-                s = s.copy(monthlyLimitGb = it)
-            }
-            (obj["renewal_day"] as? JsonPrimitive)?.intOrNull?.let {
-                s = s.copy(renewalDay = it.coerceIn(1, 31))
-            }
-            (obj["auto_detect_renewal_day"] as? JsonPrimitive)?.booleanOrNull?.let {
-                s = s.copy(autoDetectRenewalDay = it)
-            }
-            (obj["sync_history_months"] as? JsonPrimitive)?.booleanOrNull?.let {
-                s = s.copy(syncHistoryMonths = it)
-            }
-            (obj["active_msisdn"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
-                s = s.copy(activeMsisdn = it)
-            }
-            (obj["auto_sync_interval_hours"] as? JsonPrimitive)?.intOrNull?.let {
-                s = s.copy(autoSyncIntervalHours = it)
-            }
-            return s.normalized()
+            val defaults = AppSettings()
+            fun prim(key: String): JsonPrimitive? = obj[key] as? JsonPrimitive
+
+            return AppSettings(
+                monthlyLimitGb = prim("monthly_limit_gb")?.doubleOrNull ?: defaults.monthlyLimitGb,
+                renewalDay = prim("renewal_day")?.intOrNull ?: defaults.renewalDay,
+                autoDetectRenewalDay = prim("auto_detect_renewal_day")?.booleanOrNull ?: defaults.autoDetectRenewalDay,
+                syncHistoryMonths = prim("sync_history_months")?.booleanOrNull ?: defaults.syncHistoryMonths,
+                activeMsisdn = prim("active_msisdn")?.takeIf { it.isString }?.content ?: defaults.activeMsisdn,
+                autoSyncIntervalHours = prim("auto_sync_interval_hours")?.intOrNull ?: defaults.autoSyncIntervalHours,
+            ).normalized()
         }
     }
 }

@@ -20,7 +20,7 @@ data class StreamedDatiPage(
 
 /**
  * Single-pass streaming UTF-8 JSON parser for MyTIM API responses.
- * Reads directly from an [InputStream] using a fixed 8 KB byte buffer — zero response String
+ * Reads directly from an [InputStream] using a fixed 4 KB byte buffer — zero response String
  * allocation, zero JsonObject/LinkedHashMap DOM tree, zero regex, and bounded string canonicalization.
  */
 object TimStreamParser {
