@@ -350,7 +350,7 @@ class SyncServiceTest {
                 datiByProf = mapOf("PROF16" to listOf(page(1, "10:20:00", "192.00 MB"))),
                 renewalsByProf = mapOf("PROF16" to renewals("2026-11-15")),
             ),
-            request = SyncRequest(msisdn = line, fullHistory = true, forceFullHistory = false),
+            request = SyncRequest(msisdn = line, fullHistory = true),
             storage = storage,
         )
         val syncResult = res.getOrThrow()
@@ -422,6 +422,33 @@ class SyncServiceTest {
         // Once every history profile committed, routine syncs in the same month skip them.
         val (_, _, third) = runRoutedSync(secondSpec, SyncRequest(msisdn = line, fullHistory = true), storage)
         assertTrue("Expected no PROF18 request, got ${third.second}", third.second.none { it.contains("PROF18") })
+    }
+
+    @Test
+    fun partialHistoryProfileWithMissingMovementsIsRetriedOnNextSync() = runTest {
+        val storage = InMemoryStorage()
+        val partialSpec = RouteSpec(
+            aggrByProf = mapOf("PROF18" to aggr(5), "PROF17" to empty(), "PROF16" to aggr(1)),
+            datiByProf = mapOf(
+                "PROF18" to listOf(page(1, "09:00:00", "10 MB")),
+                "PROF16" to listOf(page(1, "10:00:00", "192.00 MB")),
+            ),
+        )
+        val firstResult = runRoutedSync(partialSpec, SyncRequest(msisdn = line, fullHistory = true), storage).first.getOrThrow()
+        assertEquals(1, firstResult.warnings.size)
+
+        val completeSpec = RouteSpec(
+            aggrByProf = mapOf("PROF18" to aggr(1), "PROF17" to empty(), "PROF16" to aggr(1)),
+            datiByProf = mapOf(
+                "PROF18" to listOf(page(1, "09:00:00", "10 MB")),
+                "PROF16" to listOf(page(1, "10:00:00", "192.00 MB")),
+            ),
+        )
+        val (_, _, second) = runRoutedSync(completeSpec, SyncRequest(msisdn = line, fullHistory = true), storage)
+        assertTrue("Expected partial PROF18 to be retried, got ${second.second}", second.second.any { it.contains("PROF18") })
+
+        val (_, _, third) = runRoutedSync(completeSpec, SyncRequest(msisdn = line, fullHistory = true), storage)
+        assertTrue("Expected completed PROF18 to be skipped, got ${third.second}", third.second.none { it.contains("PROF18") })
     }
 
     @Test

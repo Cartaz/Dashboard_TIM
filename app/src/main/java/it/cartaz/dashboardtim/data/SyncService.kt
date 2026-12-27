@@ -28,8 +28,6 @@ data class SyncRequest(
     val msisdn: String = "",
     /** Whether historical months (PROF17/PROF18) should be included when history is missing or month rolled over. */
     val fullHistory: Boolean = true,
-    /** Force re-downloading PROF17/PROF18 even if already synced during the current calendar month. */
-    val forceFullHistory: Boolean = false,
 )
 
 sealed class SyncOutcome {
@@ -183,8 +181,8 @@ object SyncService {
             // Closed months only need downloading once per month, and only once they really
             // committed (a skipped PROF17/PROF18 is retried on the next sync).
             val historyDone = storage.getMetadata(historyKey(msisdn)) == thisMonth
-            val needHistory = request.forceFullHistory || !hasExisting || (request.fullHistory && !historyDone)
-            val allowShortcut = hasExisting && syncedThisMonth && !request.forceFullHistory
+            val needHistory = !hasExisting || (request.fullHistory && !historyDone)
+            val allowShortcut = hasExisting && syncedThisMonth
             return if (needHistory) {
                 Triple(TimDefaults.DEFAULT_PROFILES, listOf("PROF16", "PROF17"), false)
             } else {
@@ -328,6 +326,10 @@ object SyncService {
             skipped += parsed.skipped
             if (parsed.missing > 0) {
                 warnings.add("$label: ${parsed.missing} movimenti annunciati da TIM non ricevuti.")
+                if (prof != "PROF16") {
+                    // Partial historical month: retry on the next sync instead of marking history done.
+                    historySkipped = true
+                }
             }
             if (prof == "PROF16" && parsed.missing == 0 && parsed.skipped == 0 && downloaded.prof16Signature != null) {
                 savedProf16Sig = downloaded.prof16Signature

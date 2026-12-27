@@ -94,7 +94,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private var syncJob: Job? = null
     private var refreshJob: Job? = null
     private var toastSeq: Long = 0L
-    private var pendingForceLoginFullHistory: Boolean = false
 
     private fun initialUiState(settings: AppSettings): DashboardUiState {
         val today = LocalDate.now()
@@ -354,7 +353,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
         val currentSettings = _state.value.settings
         val currentMsisdn = _state.value.msisdn
-        pendingForceLoginFullHistory = forceLogin || currentSettings.syncHistoryMonths
 
         if (forceLogin) {
             openInteractiveLoginFlow()
@@ -373,7 +371,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
             val request = SyncRequest(
                 msisdn = currentMsisdn,
-                fullHistory = pendingForceLoginFullHistory,
+                fullHistory = currentSettings.syncHistoryMonths,
             )
 
             val outcome = withContext(Dispatchers.IO) {
@@ -406,7 +404,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openInteractiveLoginFlow() {
         if (_state.value.syncing) return
-        pendingForceLoginFullHistory = true
         launchSyncJob("Errore connessione MyTIM.") {
             _state.update {
                 it.copy(
@@ -460,7 +457,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val request = SyncRequest(
                 msisdn = currentMsisdn,
                 fullHistory = _state.value.settings.syncHistoryMonths,
-                forceFullHistory = pendingForceLoginFullHistory,
             )
             val client = TimApiClient(token)
             val result = withContext(Dispatchers.IO) {
