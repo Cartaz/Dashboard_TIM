@@ -11,7 +11,6 @@ import it.cartaz.dashboardtim.core.RenewalEvent
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SyncResult
 import it.cartaz.dashboardtim.core.TimDefaults
-import it.cartaz.dashboardtim.core.TimPayloadParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
@@ -381,7 +380,7 @@ object SyncService {
             }
             storage.upsertRenewals(outcome.getOrThrow())
         }
-        val renewal = TimPayloadParser.detectRenewalDay(storage.renewals(msisdn))
+        val renewal = RenewalDetection.detectRenewalDay(storage.renewals(msisdn))
 
         if (savedProf16Sig != null) {
             storage.setMetadata("prof16_sig:$msisdn", savedProf16Sig)

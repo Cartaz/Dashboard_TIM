@@ -127,12 +127,55 @@ data class PeriodSummary(
     }
 }
 
+data class ParsedMovements(
+    val movements: List<DataMovement> = emptyList(),
+    /** Rows dropped because their date or volume could not be read. */
+    val skipped: Int = 0,
+    /** Rows MyTIM announced but never sent. */
+    val missing: Int = 0,
+)
+
 sealed class RenewalDetection {
     data object Unknown : RenewalDetection()
     data class Day(val day: Int) : RenewalDetection()
 
     /** Several offers renew on different days: the choice is the user's. */
     data object Ambiguous : RenewalDetection()
+
+    companion object {
+        private fun sameRenewalDay(a: LocalDate, b: LocalDate): Boolean {
+            fun clampedTo(day: Int, other: LocalDate): Boolean =
+                minOf(day, other.lengthOfMonth()) == other.dayOfMonth
+            return clampedTo(a.dayOfMonth, b) || clampedTo(b.dayOfMonth, a)
+        }
+
+        /**
+         * Renewal day implied by the stored renewals, newest first.
+         *
+         * A line can renew several offers (e.g. base plan and data add-on). When another offer renewed
+         * on a different day in the two months before the latest event, the choice is the user's. A
+         * renewal on the last day of a short month is clamped, so the highest recent day of that
+         * offer wins.
+         */
+        fun detectRenewalDay(newestFirst: List<RenewalEvent>): RenewalDetection {
+            val latest = newestFirst.firstOrNull() ?: return Unknown
+            val latestDate = DateRanges.parseIsoDate(latest.eventDate) ?: return Unknown
+
+            val recentFrom = latestDate.minusDays(62)
+            var sameOfferMax = latestDate.dayOfMonth
+            for (event in newestFirst) {
+                val date = DateRanges.parseIsoDate(event.eventDate) ?: continue
+                if (date.isBefore(recentFrom)) continue
+                if (event.description == latest.description) {
+                    sameOfferMax = maxOf(sameOfferMax, date.dayOfMonth)
+                } else if (!sameRenewalDay(date, latestDate)) {
+                    return Ambiguous
+                }
+            }
+            val clamped = latestDate.dayOfMonth == latestDate.lengthOfMonth()
+            return Day(if (clamped) sameOfferMax else latestDate.dayOfMonth)
+        }
+    }
 }
 
 data class SyncResult(
