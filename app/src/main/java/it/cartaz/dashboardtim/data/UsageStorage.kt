@@ -48,8 +48,10 @@ class UsageStorage(context: Context) : StorageRepository {
         val latestRenewal: RenewalEvent?,
     )
 
-    private class DbHelper(context: Context) :
-        SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+    private class DbHelper(
+        context: Context,
+        private val autoBackfill: Boolean = true,
+    ) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
         override fun onConfigure(db: SQLiteDatabase) {
             super.onConfigure(db)
@@ -66,6 +68,29 @@ class UsageStorage(context: Context) : StorageRepository {
 
         override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             createSchema(db)
+        }
+
+        override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+            createSchema(db)
+        }
+
+        override fun onOpen(db: SQLiteDatabase) {
+            super.onOpen(db)
+            if (db.isReadOnly) return
+            // Ensure additive rollup table exists (keeping DB_VERSION = 1 for 100% v1 backup/restore
+            // compatibility), then O(1) self-heal if data_movements is non-empty while rollup is empty.
+            createSchema(db)
+            if (!autoBackfill) return
+            val needsBackfill = db.rawQuery(
+                """
+                SELECT 1 WHERE EXISTS (SELECT 1 FROM data_movements LIMIT 1)
+                           AND NOT EXISTS (SELECT 1 FROM daily_usage_summary LIMIT 1)
+                """.trimIndent(),
+                null,
+            ).use { it.moveToFirst() }
+            if (needsBackfill) {
+                rebuildDailyUsageSummaryLocked(db)
+            }
         }
     }
 
@@ -157,7 +182,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
         if (result.isEmpty()) {
             db.rawQuery(
-                "SELECT DISTINCT msisdn FROM data_movements WHERE msisdn != '' ORDER BY msisdn ASC",
+                "SELECT DISTINCT msisdn FROM daily_usage_summary WHERE msisdn != '' ORDER BY msisdn ASC",
                 null,
             ).use { cursor ->
                 while (cursor.moveToNext()) {
@@ -168,40 +193,157 @@ class UsageStorage(context: Context) : StorageRepository {
         return result
     }
 
+    private data class DayKey(val msisdn: String, val eventDate: String)
+
+    private data class ExistingDayDigest(
+        val blockCount: Long,
+        val hashA: Long?,
+        val hashB: Long?,
+    )
+
+    private data class DirtyDayBatch(
+        val key: DayKey,
+        val rows: ArrayList<DataMovement>,
+        val isBrandNew: Boolean,
+        val hasDupPks: Boolean,
+        val hashA: Long,
+        val hashB: Long,
+    )
+
     override fun upsertMovements(movements: List<DataMovement>) = withDb {
         if (movements.isEmpty()) return@withDb
+        val grouped = LinkedHashMap<DayKey, ArrayList<DataMovement>>()
+        val boundsByMsisdn = LinkedHashMap<String, Array<String>>(2)
+        for (m in movements) {
+            grouped.getOrPut(DayKey(m.msisdn, m.eventDate)) { ArrayList() }.add(m)
+            val b = boundsByMsisdn[m.msisdn]
+            if (b == null) {
+                boundsByMsisdn[m.msisdn] = arrayOf(m.eventDate, m.eventDate)
+            } else {
+                if (m.eventDate < b[0]) b[0] = m.eventDate
+                if (m.eventDate > b[1]) b[1] = m.eventDate
+            }
+        }
+
         val db = writableDb()
+        // 1 range query per MSISDN instead of N per-day queries.
+        val existingByDay = HashMap<DayKey, ExistingDayDigest>(grouped.size * 2)
+        for ((msisdn, bounds) in boundsByMsisdn) {
+            readExistingDayDigestsInRangeLocked(db, msisdn, bounds[0], bounds[1], existingByDay)
+        }
+
+        val dirtyDays = ArrayList<DirtyDayBatch>(grouped.size)
+        val hashPair = LongArray(2)
+        var totalDirtyRows = 0
+        for ((key, rows) in grouped) {
+            val hasDupPks = hasDuplicatePrimaryKeys(rows)
+            var sumA = 0L
+            var sumB = 0L
+            for (m in rows) {
+                hashMovementPair(
+                    m.msisdn, m.eventDatetime, m.eventDate, m.volumeRaw,
+                    m.volumeBytes, m.description, m.amount, m.occurrenceIndex, m.sourceProfile,
+                    hashPair,
+                )
+                sumA += hashPair[0]
+                sumB += hashPair[1]
+            }
+            val existing = existingByDay[key]
+            if (!hasDupPks &&
+                existing != null &&
+                existing.hashA != null &&
+                existing.hashB != null &&
+                existing.blockCount == rows.size.toLong() &&
+                existing.hashA == sumA &&
+                existing.hashB == sumB
+            ) {
+                continue
+            }
+            dirtyDays.add(
+                DirtyDayBatch(
+                    key = key,
+                    rows = rows,
+                    isBrandNew = existing == null,
+                    hasDupPks = hasDupPks,
+                    hashA = sumA,
+                    hashB = sumB,
+                ),
+            )
+            totalDirtyRows += rows.size
+        }
+        if (dirtyDays.isEmpty()) return@withDb
+
         db.beginTransaction()
         try {
+            // Fixed batch sizes (50 + 1) avoid thrashing Android's 25-entry prepared statement cache
+            // while cutting VDBE executions & JNI execute() crossings up to 50x on bulk syncs.
+            val chunkStmt = if (totalDirtyRows >= UPSERT_BATCH_SIZE) {
+                db.compileStatement(BATCH_UPSERT_SQL)
+            } else {
+                null
+            }
+            val singleStmt = db.compileStatement(SINGLE_UPSERT_SQL)
+            try {
+                val flatBuf = if (chunkStmt != null) ArrayList<DataMovement>(UPSERT_BATCH_SIZE) else null
+                for (day in dirtyDays) {
+                    if (chunkStmt != null && flatBuf != null) {
+                        for (m in day.rows) {
+                            flatBuf.add(m)
+                            if (flatBuf.size == UPSERT_BATCH_SIZE) {
+                                bindAndExecuteBatch(chunkStmt, flatBuf)
+                                flatBuf.clear()
+                            }
+                        }
+                    } else {
+                        for (m in day.rows) {
+                            bindSingleMovement(singleStmt, m)
+                            singleStmt.execute()
+                        }
+                    }
+                }
+                if (flatBuf != null) {
+                    for (m in flatBuf) {
+                        bindSingleMovement(singleStmt, m)
+                        singleStmt.execute()
+                    }
+                }
+            } finally {
+                chunkStmt?.close()
+                singleStmt.close()
+            }
+
             db.compileStatement(
                 """
-                INSERT INTO data_movements (
-                    msisdn, event_datetime, event_date, volume_raw,
-                    volume_bytes, description, amount, occurrence_index, source_profile
+                INSERT OR REPLACE INTO daily_usage_summary (
+                    msisdn, event_date, total_bytes, block_count,
+                    first_time, last_time, day_hash_a, day_hash_b
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(msisdn, event_datetime, volume_raw, description, occurrence_index)
-                DO UPDATE SET
-                    volume_bytes = excluded.volume_bytes,
-                    amount = excluded.amount,
-                    source_profile = excluded.source_profile
-                WHERE volume_bytes != excluded.volume_bytes
-                   OR amount != excluded.amount
-                   OR source_profile != excluded.source_profile
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
-            ).use { stmt ->
-                for (m in movements) {
-                    stmt.clearBindings()
-                    stmt.bindString(1, m.msisdn)
-                    stmt.bindString(2, m.eventDatetime)
-                    stmt.bindString(3, m.eventDate)
-                    stmt.bindString(4, m.volumeRaw)
-                    stmt.bindLong(5, m.volumeBytes)
-                    stmt.bindString(6, m.description)
-                    stmt.bindDouble(7, m.amount)
-                    stmt.bindLong(8, m.occurrenceIndex.toLong())
-                    stmt.bindString(9, m.sourceProfile)
-                    stmt.execute()
+            ).use { summaryStmt ->
+                for (day in dirtyDays) {
+                    if (day.isBrandNew && !day.hasDupPks && day.rows.all { it.eventDatetime.startsWith(day.key.eventDate) }) {
+                        var totalBytes = 0L
+                        var firstTime: String? = null
+                        var lastTime: String? = null
+                        for (m in day.rows) {
+                            totalBytes += m.volumeBytes
+                            val t = extractHhMm(m.eventDatetime)
+                            if (firstTime == null || t < firstTime) firstTime = t
+                            if (lastTime == null || t > lastTime) lastTime = t
+                        }
+                        summaryStmt.bindString(1, day.key.msisdn)
+                        summaryStmt.bindString(2, day.key.eventDate)
+                        summaryStmt.bindLong(3, totalBytes)
+                        summaryStmt.bindLong(4, day.rows.size.toLong())
+                        summaryStmt.bindString(5, firstTime ?: "")
+                        summaryStmt.bindString(6, lastTime ?: "")
+                        summaryStmt.bindLong(7, day.hashA)
+                        summaryStmt.bindLong(8, day.hashB)
+                        summaryStmt.execute()
+                    } else {
+                        recomputeDaySummaryFromTableLocked(db, summaryStmt, day.key.msisdn, day.key.eventDate, hashPair)
+                    }
                 }
             }
             db.setTransactionSuccessful()
@@ -209,6 +351,112 @@ class UsageStorage(context: Context) : StorageRepository {
             db.endTransaction()
         }
         invalidateArchiveMetaLocked()
+    }
+
+    private fun bindSingleMovement(stmt: android.database.sqlite.SQLiteStatement, m: DataMovement) {
+        stmt.bindString(1, m.msisdn)
+        stmt.bindString(2, m.eventDatetime)
+        stmt.bindString(3, m.eventDate)
+        stmt.bindString(4, m.volumeRaw)
+        stmt.bindLong(5, m.volumeBytes)
+        stmt.bindString(6, m.description)
+        stmt.bindDouble(7, m.amount)
+        stmt.bindLong(8, m.occurrenceIndex.toLong())
+        stmt.bindString(9, m.sourceProfile)
+    }
+
+    private fun bindAndExecuteBatch(stmt: android.database.sqlite.SQLiteStatement, batch: List<DataMovement>) {
+        var idx = 1
+        for (i in 0 until batch.size) {
+            val m = batch[i]
+            stmt.bindString(idx++, m.msisdn)
+            stmt.bindString(idx++, m.eventDatetime)
+            stmt.bindString(idx++, m.eventDate)
+            stmt.bindString(idx++, m.volumeRaw)
+            stmt.bindLong(idx++, m.volumeBytes)
+            stmt.bindString(idx++, m.description)
+            stmt.bindDouble(idx++, m.amount)
+            stmt.bindLong(idx++, m.occurrenceIndex.toLong())
+            stmt.bindString(idx++, m.sourceProfile)
+        }
+        stmt.execute()
+    }
+
+    private fun readExistingDayDigestsInRangeLocked(
+        db: SQLiteDatabase,
+        msisdn: String,
+        minDate: String,
+        maxDate: String,
+        out: HashMap<DayKey, ExistingDayDigest>,
+    ) {
+        db.rawQuery(
+            """
+            SELECT event_date, block_count, day_hash_a, day_hash_b
+            FROM daily_usage_summary
+            WHERE msisdn = ? AND event_date >= ? AND event_date <= ?
+            """.trimIndent(),
+            arrayOf(msisdn, minDate, maxDate),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out[DayKey(msisdn, c.getString(0))] = ExistingDayDigest(
+                    blockCount = c.getLong(1),
+                    hashA = if (c.isNull(2)) null else c.getLong(2),
+                    hashB = if (c.isNull(3)) null else c.getLong(3),
+                )
+            }
+        }
+    }
+
+    private fun recomputeDaySummaryFromTableLocked(
+        db: SQLiteDatabase,
+        summaryStmt: android.database.sqlite.SQLiteStatement,
+        msisdn: String,
+        eventDate: String,
+        hashPair: LongArray,
+    ) {
+        var totalBytes = 0L
+        var blockCount = 0L
+        var firstTime: String? = null
+        var lastTime: String? = null
+        var sumA = 0L
+        var sumB = 0L
+        db.rawQuery(
+            """
+            SELECT event_datetime, volume_raw, volume_bytes, description, amount, occurrence_index, source_profile
+            FROM data_movements
+            WHERE msisdn = ? AND event_date = ?
+            """.trimIndent(),
+            arrayOf(msisdn, eventDate),
+        ).use { c ->
+            while (c.moveToNext()) {
+                val dt = c.getString(0)
+                val volRaw = c.getString(1)
+                val volBytes = c.getLong(2)
+                val desc = c.getString(3)
+                val amount = c.getDouble(4)
+                val occIdx = c.getInt(5)
+                val srcProf = c.getString(6)
+                totalBytes += volBytes
+                blockCount++
+                val t = extractHhMm(dt)
+                if (firstTime == null || t < firstTime) firstTime = t
+                if (lastTime == null || t > lastTime) lastTime = t
+                hashMovementPair(msisdn, dt, eventDate, volRaw, volBytes, desc, amount, occIdx, srcProf, hashPair)
+                sumA += hashPair[0]
+                sumB += hashPair[1]
+            }
+        }
+        if (blockCount > 0L) {
+            summaryStmt.bindString(1, msisdn)
+            summaryStmt.bindString(2, eventDate)
+            summaryStmt.bindLong(3, totalBytes)
+            summaryStmt.bindLong(4, blockCount)
+            summaryStmt.bindString(5, firstTime ?: "")
+            summaryStmt.bindString(6, lastTime ?: "")
+            summaryStmt.bindLong(7, sumA)
+            summaryStmt.bindLong(8, sumB)
+            summaryStmt.execute()
+        }
     }
 
     override fun upsertRenewals(renewals: List<RenewalEvent>) = withDb {
@@ -361,7 +609,7 @@ class UsageStorage(context: Context) : StorageRepository {
     override fun countMovements(msisdn: String): Long = withDb {
         val db = readableDb()
         db.rawQuery(
-            "SELECT COUNT(*) FROM data_movements WHERE msisdn = ?",
+            "SELECT COALESCE(SUM(block_count), 0) FROM daily_usage_summary WHERE msisdn = ?",
             arrayOf(msisdn),
         ).use { cursor ->
             if (cursor.moveToFirst()) cursor.getLong(0).coerceAtLeast(0L) else 0L
@@ -372,7 +620,7 @@ class UsageStorage(context: Context) : StorageRepository {
 
     private fun hasMovementsLocked(db: SQLiteDatabase, msisdn: String): Boolean =
         db.rawQuery(
-            "SELECT 1 FROM data_movements WHERE msisdn = ? LIMIT 1",
+            "SELECT 1 FROM daily_usage_summary WHERE msisdn = ? LIMIT 1",
             arrayOf(msisdn),
         ).use { it.moveToFirst() }
 
@@ -388,17 +636,11 @@ class UsageStorage(context: Context) : StorageRepository {
         val byDate = LinkedHashMap<LocalDate, DailyUsage>()
         db.rawQuery(
             """
-            SELECT
-                event_date,
-                SUM(volume_bytes) AS total_bytes,
-                COUNT(*) AS block_count,
-                MIN(substr(event_datetime, 12, 5)) AS first_time,
-                MAX(substr(event_datetime, 12, 5)) AS last_time
-            FROM data_movements
+            SELECT event_date, total_bytes, block_count, first_time, last_time
+            FROM daily_usage_summary
             WHERE msisdn = ?
               AND event_date >= ?
               AND event_date <= ?
-            GROUP BY event_date
             ORDER BY event_date ASC
             """.trimIndent(),
             arrayOf(msisdn, startIso, endIso),
@@ -473,15 +715,14 @@ class UsageStorage(context: Context) : StorageRepository {
             var totalCount = 0L
             var minDate: LocalDate? = null
             var maxDate: LocalDate? = null
-            // Separate scalar MIN/MAX let SQLite use O(log N) index endpoint seeks instead of scanning all rows.
+            // O(days) rollup scan (~365 rows) instead of scanning all raw data_movements rows.
             db.rawQuery(
                 """
-                SELECT
-                    (SELECT COUNT(*) FROM data_movements WHERE msisdn = ?),
-                    (SELECT MIN(event_date) FROM data_movements WHERE msisdn = ?),
-                    (SELECT MAX(event_date) FROM data_movements WHERE msisdn = ?)
+                SELECT COALESCE(SUM(block_count), 0), MIN(event_date), MAX(event_date)
+                FROM daily_usage_summary
+                WHERE msisdn = ?
                 """.trimIndent(),
-                arrayOf(msisdn, msisdn, msisdn),
+                arrayOf(msisdn),
             ).use { cursor ->
                 if (cursor.moveToFirst()) {
                     totalCount = cursor.getLong(0).coerceAtLeast(0L)
@@ -541,7 +782,7 @@ class UsageStorage(context: Context) : StorageRepository {
         val db = readableDb()
         val lastSyncAt = lastSyncLocked(db, msisdn)
         val maxDateRaw: String? = db.rawQuery(
-            "SELECT MAX(event_date) FROM data_movements WHERE msisdn = ?",
+            "SELECT MAX(event_date) FROM daily_usage_summary WHERE msisdn = ?",
             arrayOf(msisdn),
         ).use { cursor ->
             if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
@@ -633,9 +874,12 @@ class UsageStorage(context: Context) : StorageRepository {
             File("${dbFile.absolutePath}-wal").delete()
             File("${dbFile.absolutePath}-shm").delete()
             sourceFile.copyTo(dbFile, overwrite = true)
-            helper = DbHelper(appContext)
-            // Ensure all 4 schema tables exist even if imported from an older version
-            createSchema(helper.writableDatabase)
+            helper = DbHelper(appContext, autoBackfill = false)
+            // Ensure all schema tables exist and rebuild daily rollup unconditionally
+            // (imported file may be a legacy desktop archive or desktop-edited export).
+            val importedDb = helper.writableDatabase
+            createSchema(importedDb)
+            rebuildDailyUsageSummaryLocked(importedDb)
             invalidateArchiveMetaLocked()
         } catch (e: Exception) {
             runCatching { helper.close() }
@@ -669,6 +913,7 @@ class UsageStorage(context: Context) : StorageRepository {
         db.beginTransaction()
         try {
             db.delete("data_movements", null, null)
+            db.delete("daily_usage_summary", null, null)
             db.delete("renewals", null, null)
             db.delete("sim_lines", null, null)
             db.delete("sync_metadata", null, null)
@@ -689,7 +934,190 @@ class UsageStorage(context: Context) : StorageRepository {
             "description", "amount", "occurrence_index", "source_profile",
         )
         private const val DB_VERSION = 1
+        internal const val UPSERT_BATCH_SIZE = 50
         private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
+
+        private const val UPSERT_PREFIX =
+            "INSERT INTO data_movements (" +
+                "msisdn, event_datetime, event_date, volume_raw, " +
+                "volume_bytes, description, amount, occurrence_index, source_profile" +
+                ") VALUES "
+        private const val UPSERT_SUFFIX =
+            " ON CONFLICT(msisdn, event_datetime, volume_raw, description, occurrence_index) " +
+                "DO UPDATE SET " +
+                "volume_bytes = excluded.volume_bytes, " +
+                "amount = excluded.amount, " +
+                "source_profile = excluded.source_profile " +
+                "WHERE volume_bytes != excluded.volume_bytes " +
+                "OR amount != excluded.amount " +
+                "OR source_profile != excluded.source_profile"
+
+        private val SINGLE_UPSERT_SQL = "$UPSERT_PREFIX(?,?,?,?,?,?,?,?,?)$UPSERT_SUFFIX"
+        private val BATCH_UPSERT_SQL: String = buildString(UPSERT_BATCH_SIZE * 20 + 256) {
+            append(UPSERT_PREFIX)
+            for (i in 0 until UPSERT_BATCH_SIZE) {
+                if (i > 0) append(',')
+                append("(?,?,?,?,?,?,?,?,?)")
+            }
+            append(UPSERT_SUFFIX)
+        }
+
+        internal fun extractHhMm(eventDatetime: String): String =
+            if (eventDatetime.length <= 11) "" else eventDatetime.substring(11, minOf(16, eventDatetime.length))
+
+        private fun mix64(z0: Long): Long {
+            var z = z0
+            z = (z xor (z ushr 30)) * -4658895280553007687L
+            z = (z xor (z ushr 27)) * -7723592293110705685L
+            return z xor (z ushr 31)
+        }
+
+        private fun mixStringDual(a0: Long, b0: Long, s: String, out: LongArray) {
+            val len = s.length
+            var ha = mix64(a0 xor len.toLong())
+            var hb = mix64(b0 xor (len.toLong() * -7046029254386353131L))
+            for (i in 0 until len) {
+                val c = s[i].code.toLong()
+                ha = (ha * -7046029288466431989L) xor c
+                hb = (hb * -4417276706812531889L) xor (c + i.toLong())
+            }
+            out[0] = mix64(ha)
+            out[1] = mix64(hb)
+        }
+
+        /** Single-pass 128-bit SplitMix64 row digest (canonicalizes `-0.0 -> +0.0`, length-delimited). */
+        internal fun hashMovementPair(
+            msisdn: String,
+            eventDatetime: String,
+            eventDate: String,
+            volumeRaw: String,
+            volumeBytes: Long,
+            description: String,
+            amount: Double,
+            occurrenceIndex: Int,
+            sourceProfile: String,
+            out: LongArray,
+        ) {
+            val normAmountBits = java.lang.Double.doubleToLongBits(if (amount == 0.0) 0.0 else amount)
+            out[0] = 0x243F6A8885A308D3L
+            out[1] = -0x4D8B97F3E2A1C567L
+            mixStringDual(out[0], out[1], msisdn, out)
+            mixStringDual(out[0], out[1], eventDatetime, out)
+            mixStringDual(out[0], out[1], eventDate, out)
+            mixStringDual(out[0], out[1], volumeRaw, out)
+            out[0] = mix64(out[0] xor volumeBytes)
+            out[1] = mix64(out[1] + volumeBytes * -7046029254386353131L)
+            mixStringDual(out[0], out[1], description, out)
+            out[0] = mix64(out[0] xor normAmountBits)
+            out[1] = mix64(out[1] + normAmountBits)
+            out[0] = mix64(out[0] xor occurrenceIndex.toLong())
+            out[1] = mix64(out[1] xor (occurrenceIndex.toLong() * -4417276706812531889L))
+            mixStringDual(out[0], out[1], sourceProfile, out)
+        }
+
+        internal fun hashMovementA(
+            msisdn: String, eventDatetime: String, eventDate: String, volumeRaw: String,
+            volumeBytes: Long, description: String, amount: Double, occurrenceIndex: Int, sourceProfile: String,
+        ): Long = LongArray(2).also {
+            hashMovementPair(msisdn, eventDatetime, eventDate, volumeRaw, volumeBytes, description, amount, occurrenceIndex, sourceProfile, it)
+        }[0]
+
+        internal fun hashMovementB(
+            msisdn: String, eventDatetime: String, eventDate: String, volumeRaw: String,
+            volumeBytes: Long, description: String, amount: Double, occurrenceIndex: Int, sourceProfile: String,
+        ): Long = LongArray(2).also {
+            hashMovementPair(msisdn, eventDatetime, eventDate, volumeRaw, volumeBytes, description, amount, occurrenceIndex, sourceProfile, it)
+        }[1]
+
+        private data class MovementPk(
+            val msisdn: String,
+            val eventDatetime: String,
+            val volumeRaw: String,
+            val description: String,
+            val occurrenceIndex: Int,
+        )
+
+        /**
+         * Zero-HashMap fast-path when timestamps arrive monotonically (all TIM `order=1` pages)
+         * and same-second runs stay compact (<= 8 entries); promotes to an O(N) HashSet when
+         * timestamp direction reverses or a same-second burst exceeds 8 rows.
+         */
+        internal fun hasDuplicatePrimaryKeys(rows: List<DataMovement>): Boolean {
+            val n = rows.size
+            if (n <= 1) return false
+            var dir = 0
+            var sameSecStart = 0
+            var prevDt = rows[0].eventDatetime
+            for (i in 1 until n) {
+                val m = rows[i]
+                val cmp = m.eventDatetime.compareTo(prevDt)
+                if (cmp == 0) {
+                    if (i - sameSecStart >= 8) {
+                        return hasDuplicatePrimaryKeysUnordered(rows)
+                    }
+                    for (j in sameSecStart until i) {
+                        val prev = rows[j]
+                        if (prev.msisdn == m.msisdn &&
+                            prev.volumeRaw == m.volumeRaw &&
+                            prev.description == m.description &&
+                            prev.occurrenceIndex == m.occurrenceIndex
+                        ) {
+                            return true
+                        }
+                    }
+                } else {
+                    val step = if (cmp > 0) 1 else -1
+                    if (dir == 0) {
+                        dir = step
+                    } else if (dir != step) {
+                        return hasDuplicatePrimaryKeysUnordered(rows)
+                    }
+                    prevDt = m.eventDatetime
+                    sameSecStart = i
+                }
+            }
+            return false
+        }
+
+        private fun hasDuplicatePrimaryKeysUnordered(rows: List<DataMovement>): Boolean {
+            val seen = HashSet<MovementPk>(rows.size * 2)
+            for (m in rows) {
+                if (!seen.add(MovementPk(m.msisdn, m.eventDatetime, m.volumeRaw, m.description, m.occurrenceIndex))) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun rebuildDailyUsageSummaryLocked(db: SQLiteDatabase) {
+            val ownTx = !db.inTransaction()
+            if (ownTx) db.beginTransaction()
+            try {
+                db.execSQL("DELETE FROM daily_usage_summary")
+                db.execSQL(
+                    """
+                    INSERT INTO daily_usage_summary (
+                        msisdn, event_date, total_bytes, block_count,
+                        first_time, last_time, day_hash_a, day_hash_b
+                    )
+                    SELECT
+                        msisdn,
+                        event_date,
+                        SUM(volume_bytes),
+                        COUNT(*),
+                        COALESCE(MIN(substr(event_datetime, 12, 5)), ''),
+                        COALESCE(MAX(substr(event_datetime, 12, 5)), ''),
+                        NULL,
+                        NULL
+                    FROM data_movements
+                    GROUP BY msisdn, event_date
+                    """.trimIndent(),
+                )
+                if (ownTx) db.setTransactionSuccessful()
+            } finally {
+                if (ownTx) db.endTransaction()
+            }
+        }
 
         private fun createSchema(db: SQLiteDatabase) {
             db.execSQL(
@@ -712,6 +1140,21 @@ class UsageStorage(context: Context) : StorageRepository {
                 """
                 CREATE INDEX IF NOT EXISTS idx_movements_msisdn_date
                     ON data_movements (msisdn, event_date)
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS daily_usage_summary (
+                    msisdn TEXT NOT NULL,
+                    event_date TEXT NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    block_count INTEGER NOT NULL,
+                    first_time TEXT NOT NULL,
+                    last_time TEXT NOT NULL,
+                    day_hash_a INTEGER,
+                    day_hash_b INTEGER,
+                    PRIMARY KEY (msisdn, event_date)
+                ) WITHOUT ROWID
                 """.trimIndent(),
             )
             db.execSQL(
