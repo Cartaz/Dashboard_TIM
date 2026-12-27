@@ -1,3 +1,4 @@
+import com.android.build.api.variant.HostTestBuilder
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.api.tasks.testing.logging.TestLogEvent
 
@@ -70,6 +71,9 @@ android {
 androidComponents {
     beforeVariants { variantBuilder ->
         variantBuilder.androidTest.enable = file("src/androidTest").exists()
+        if (variantBuilder.buildType == "release" && !file("src/release").exists()) {
+            variantBuilder.hostTests[HostTestBuilder.UNIT_TEST_TYPE]?.enable = false
+        }
     }
 }
 
