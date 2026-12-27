@@ -219,6 +219,11 @@ class WidgetStatusStore(context: Context) {
         get() = prefs.getString(KEY_LAST_ERROR, "") ?: ""
         set(value) { prefs.edit().putString(KEY_LAST_ERROR, value).apply() }
 
+    /** Last periodic sync interval persisted in WorkManager (`-1` = unknown/not yet synced). */
+    var scheduledSyncInterval: Int
+        get() = prefs.getInt(KEY_SCHEDULED_SYNC_INTERVAL, -1)
+        set(value) { prefs.edit().putInt(KEY_SCHEDULED_SYNC_INTERVAL, value).apply() }
+
     fun markSyncSuccess() {
         prefs.edit()
             .putBoolean(KEY_SYNCING, false)
@@ -247,6 +252,7 @@ class WidgetStatusStore(context: Context) {
         private const val KEY_SYNCING = "syncing"
         private const val KEY_NEEDS_LOGIN = "needs_login"
         private const val KEY_LAST_ERROR = "last_error"
+        private const val KEY_SCHEDULED_SYNC_INTERVAL = "scheduled_sync_interval"
     }
 }
 

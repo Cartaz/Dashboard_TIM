@@ -127,16 +127,25 @@ object SyncScheduler {
         intervalHours: Int,
         replaceExisting: Boolean = true,
     ) {
+        val app = context.applicationContext as? DashboardTimApplication
+        val status = app?.widgetStatusStore
+        val targetInterval = intervalHours.coerceAtLeast(0)
+        if (!replaceExisting && status != null && status.scheduledSyncInterval == targetInterval) {
+            return
+        }
         val wm = WorkManager.getInstance(context.applicationContext)
-        if (intervalHours <= 0) {
-            wm.cancelUniqueWork(PERIODIC_WORK_NAME)
+        if (targetInterval <= 0) {
+            if (status == null || status.scheduledSyncInterval != 0) {
+                wm.cancelUniqueWork(PERIODIC_WORK_NAME)
+                status?.scheduledSyncInterval = 0
+            }
             return
         }
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
         val request = PeriodicWorkRequestBuilder<SyncWorker>(
-            intervalHours.toLong(),
+            targetInterval.toLong(),
             TimeUnit.HOURS,
             30L,
             TimeUnit.MINUTES,
@@ -150,16 +159,21 @@ object SyncScheduler {
             ExistingPeriodicWorkPolicy.KEEP
         }
         wm.enqueueUniquePeriodicWork(PERIODIC_WORK_NAME, policy, request)
+        status?.scheduledSyncInterval = targetInterval
     }
 
     fun cancelPeriodicSync(context: Context) {
+        val status = (context.applicationContext as? DashboardTimApplication)?.widgetStatusStore
+        if (status != null && status.scheduledSyncInterval == 0) return
         WorkManager.getInstance(context.applicationContext).cancelUniqueWork(PERIODIC_WORK_NAME)
+        status?.scheduledSyncInterval = 0
     }
 
     fun cancelAllSyncWork(context: Context) {
         val wm = WorkManager.getInstance(context.applicationContext)
         wm.cancelUniqueWork(PERIODIC_WORK_NAME)
         wm.cancelUniqueWork(WIDGET_REFRESH_WORK_NAME)
+        (context.applicationContext as? DashboardTimApplication)?.widgetStatusStore?.scheduledSyncInterval = 0
     }
 
     fun enqueueImmediateWidgetSync(context: Context) {

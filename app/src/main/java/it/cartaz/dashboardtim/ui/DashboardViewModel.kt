@@ -392,7 +392,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val currentSettings = _state.value.settings
         val currentMsisdn = _state.value.msisdn
 
-        if (forceLogin) {
+        if (forceLogin || widgetStatus.needsLogin) {
             openInteractiveLoginFlow()
             return
         }
@@ -432,7 +432,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                             showLoginScreen = true,
                         )
                     }
-                    widgetStatus.isSyncing = false
+                    widgetStatus.markNeedsLogin()
+                    SyncScheduler.cancelPeriodicSync(app)
                     MonthlyUsageWidgetProvider.refreshAll(app)
                 }
                 is SyncOutcome.Failure -> finishSyncError(outcome.error)
