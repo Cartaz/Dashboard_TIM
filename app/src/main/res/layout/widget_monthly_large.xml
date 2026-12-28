@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -13,19 +14,20 @@
         android:layout_height="wrap_content" />
 
     <!-- Bottom Inset Chart Section (14-day daily trend) -->
-    <LinearLayout
+    <RelativeLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_marginTop="10dp"
         android:layout_weight="1"
         android:background="@drawable/widget_inset_bg"
-        android:orientation="vertical"
         android:paddingHorizontal="10dp"
         android:paddingVertical="8dp">
 
         <LinearLayout
+            android:id="@+id/widget_chart_header"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_alignParentTop="true"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -43,30 +45,30 @@
                 android:id="@+id/widget_chart_budget"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Budget 20,0 GB/g"
                 android:textColor="#878787"
-                android:textSize="9sp" />
+                android:textSize="9sp"
+                tools:text="Budget 20,0 GB/g" />
         </LinearLayout>
 
         <ImageView
             android:id="@+id/widget_chart_image"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
+            android:layout_height="match_parent"
+            android:layout_below="@id/widget_chart_header"
             android:layout_marginTop="4dp"
-            android:layout_weight="1"
             android:contentDescription="@null"
             android:scaleType="fitXY" />
 
         <TextView
             android:id="@+id/widget_chart_empty"
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
+            android:layout_height="match_parent"
+            android:layout_below="@id/widget_chart_header"
             android:gravity="center"
             android:text="Accedi a MyTIM per vedere l'andamento giornaliero"
             android:textColor="#6A6A6A"
             android:textSize="11sp"
             android:visibility="gone" />
-    </LinearLayout>
+    </RelativeLayout>
 
 </LinearLayout>

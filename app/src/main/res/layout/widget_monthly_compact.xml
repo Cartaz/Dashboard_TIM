@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -24,9 +25,9 @@
             android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="15 Nov – 14 Dic"
             android:textColor="#878787"
-            android:textSize="10sp" />
+            android:textSize="10sp"
+            tools:text="15 Nov – 14 Dic" />
     </LinearLayout>
 
     <ImageButton
