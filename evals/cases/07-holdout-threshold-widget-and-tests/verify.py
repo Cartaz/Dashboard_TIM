@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from verify_common import added_lines_in_diff, emit_result, git_diff_file, run_dev
+from verify_common import added_lines_in_diff, check_unit_tests, emit_result, git_diff_file, read_kt_tree
 
 ws = Path(sys.argv[1])
 checks = []
@@ -16,16 +16,14 @@ checks.append({
     "detail": "PeriodSummary.isAboveNinetyPercent defined",
 })
 
-ui_files = list((ws / "app/src/main/java/it/cartaz/dashboardtim/ui").rglob("*.kt"))
-ui_text = "\n".join(f.read_text(encoding="utf-8") for f in ui_files)
+ui_text = read_kt_tree(ws, "app/src/main/java/it/cartaz/dashboardtim/ui")
 checks.append({
     "name": "app_ui_updated",
     "passed": ("Soglia 90%" in ui_text and "isAboveNinetyPercent" in ui_text),
     "detail": "App UI shows 'Soglia 90%' using isAboveNinetyPercent",
 })
 
-widget_files = list((ws / "app/src/main/java/it/cartaz/dashboardtim/widget").rglob("*.kt"))
-widget_text = "\n".join(f.read_text(encoding="utf-8") for f in widget_files)
+widget_text = read_kt_tree(ws, "app/src/main/java/it/cartaz/dashboardtim/widget")
 checks.append({
     "name": "widget_parity_updated",
     "passed": ("isAboveNinetyPercent" in widget_text and "Soglia 90%" in widget_text),
@@ -40,11 +38,6 @@ checks.append({
     "detail": f"SummaryBuilderTest added without wall-clock now() (wall_clock={uses_wall_clock})",
 })
 
-ok_test, out_test = run_dev(ws, "test")
-checks.append({
-    "name": "unit_tests_pass",
-    "passed": ok_test,
-    "detail": out_test.splitlines()[-1] if out_test else "",
-})
+checks.append(check_unit_tests(ws))
 
 emit_result(checks)

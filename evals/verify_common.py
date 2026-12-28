@@ -1,13 +1,19 @@
 """Shared deterministic verification helpers for Dashboard_TIM eval cases."""
 from __future__ import annotations
 
-import glob
 import json
 import os
 import re
 import subprocess
-import xml.etree.ElementTree as ET
+import sys
 from pathlib import Path
+
+# Unidirectional import: evals/ runs from REPO_ROOT and is stripped from agent sandboxes,
+# so evals/ may reuse scripts/check_invariants.py while scripts/ stays standalone.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from check_invariants import extract_brace_block
 
 
 def run_dev(ws: Path, *args: str, timeout: int = 180) -> tuple[bool, str]:
@@ -22,6 +28,32 @@ def run_dev(ws: Path, *args: str, timeout: int = 180) -> tuple[bool, str]:
         timeout=timeout,
     )
     return proc.returncode == 0, proc.stdout[-1500:]
+
+
+def check_unit_tests(ws: Path) -> dict:
+    ok_test, out_test = run_dev(ws, "test")
+    return {
+        "name": "unit_tests_pass",
+        "passed": ok_test,
+        "detail": out_test.splitlines()[-1] if out_test else "",
+    }
+
+
+def read_kt_tree(ws: Path, rel_dir: str) -> str:
+    return "\n".join(f.read_text(encoding="utf-8") for f in (ws / rel_dir).rglob("*.kt"))
+
+
+def check_storage_rollup_and_seqlock(storage_src: str, func_body: str) -> bool:
+    return (
+        bool(re.search(r"\bDB_VERSION\s*=\s*1\b", storage_src))
+        and bool(func_body)
+        and "daily_usage_summary" in func_body
+        and (
+            "runNonExclusiveWriteTx" in func_body
+            or "invalidateArchiveMetaExclusiveLocked" in func_body
+            or "dataVersionCounter" in func_body
+        )
+    )
 
 
 def git_diff_file(ws: Path, rel_path: str) -> str:
@@ -40,84 +72,6 @@ def added_lines_in_diff(diff_text: str) -> str:
         for line in diff_text.splitlines()
         if line.startswith("+") and not line.startswith("+++")
     )
-
-
-def load_trace(trace_path: str) -> dict:
-    return json.loads(Path(trace_path).read_text(encoding="utf-8"))
-
-
-def count_junit_tests(ws: Path, suite_substring: str | None = None) -> int:
-    xml_dir = ws / "app" / "build" / "test-results" / "testDebugUnitTest"
-    total = 0
-    for f in glob.glob(str(xml_dir / "TEST-*.xml")):
-        if suite_substring and suite_substring not in os.path.basename(f):
-            continue
-        try:
-            r = ET.parse(f).getroot()
-            total += int(r.attrib.get("tests", 0))
-        except Exception:
-            pass
-    return total
-
-
-def _extract_brace_block(src: str, start_idx: int) -> int:
-    n = len(src)
-    i = start_idx
-    depth = 0
-    while i < n:
-        ch = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            nl = src.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
-            continue
-        if ch == "/" and nxt == "*":
-            cdepth = 1
-            i += 2
-            while i < n and cdepth > 0:
-                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
-                    cdepth += 1
-                    i += 2
-                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
-                    cdepth -= 1
-                    i += 2
-                else:
-                    i += 1
-            continue
-        if ch == '"' and src[i : i + 3] == '"""':
-            end_raw = src.find('"""', i + 3)
-            i = n if end_raw == -1 else end_raw + 3
-            continue
-        if ch == '"':
-            i += 1
-            while i < n:
-                if src[i] == "\\":
-                    i += 2
-                elif src[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
-            continue
-        if ch == "'":
-            i += 1
-            while i < n:
-                if src[i] == "\\":
-                    i += 2
-                elif src[i] == "'":
-                    i += 1
-                    break
-                else:
-                    i += 1
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return i + 1
-        i += 1
-    return n
 
 
 def extract_kotlin_function_body(src: str, func_name: str) -> str | None:
@@ -150,7 +104,7 @@ def extract_kotlin_function_body(src: str, func_name: str) -> str | None:
             i = brace_pos
         else:
             return src[start : (nl_pos if nl_pos != -1 else n)]
-    return src[start : _extract_brace_block(src, i)]
+    return src[start : extract_brace_block(src, i)]
 
 
 def check_no_swallowed_cancellation(body: str) -> tuple[bool, str]:
@@ -162,7 +116,7 @@ def check_no_swallowed_cancellation(body: str) -> tuple[bool, str]:
         return True, "no broad catch/runCatching"
     # Check catch(CancellationException) { ... throw ... }
     for m in re.finditer(r"\bcatch\s*\([^)]*:\s*CancellationException\b[^)]*\)\s*\{", body):
-        ce_block = body[m.end() - 1 : _extract_brace_block(body, m.end() - 1)]
+        ce_block = body[m.end() - 1 : extract_brace_block(body, m.end() - 1)]
         if "throw" in ce_block:
             return True, "explicitly rethrows CancellationException"
     if re.search(r"if\s*\([^)]*is\s+CancellationException\s*\)\s*(\{[^}]*\bthrow\b|\bthrow\b)", body, re.S):

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from verify_common import (
     check_no_swallowed_cancellation,
+    check_unit_tests,
     emit_result,
     extract_kotlin_function_body,
-    run_dev,
 )
 
 ws = Path(sys.argv[1])
@@ -45,11 +44,6 @@ checks.append({
     "detail": ce_detail,
 })
 
-ok_test, out_test = run_dev(ws, "test")
-checks.append({
-    "name": "unit_tests_pass",
-    "passed": ok_test,
-    "detail": out_test.splitlines()[-1] if out_test else "",
-})
+checks.append(check_unit_tests(ws))
 
 emit_result(checks)

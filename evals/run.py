@@ -350,7 +350,7 @@ def main() -> int:
     ap.add_argument("--output", type=Path, default=None, help="Explicit output JSON path")
     args = ap.parse_args()
 
-    split = "all" if args.all else (args.split or ("all" if args.case else "train"))
+    split = "all" if args.all else (args.split or "train")
     cases = discover_cases(None if args.case else split, args.case)
     if not cases:
         print("No matching cases found.", file=sys.stderr)

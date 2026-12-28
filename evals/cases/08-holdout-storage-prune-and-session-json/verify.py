@@ -6,9 +6,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from verify_common import (
     check_no_swallowed_cancellation,
+    check_storage_rollup_and_seqlock,
+    check_unit_tests,
     emit_result,
     extract_kotlin_function_body,
-    run_dev,
 )
 
 ws = Path(sys.argv[1])
@@ -31,16 +32,7 @@ checks.append({
 del_body = extract_kotlin_function_body(storage_src, "deleteMovementsOlderThan") or ""
 checks.append({
     "name": "storage_db_version_and_rollup_seqlock",
-    "passed": (
-        bool(re.search(r"\bDB_VERSION\s*=\s*1\b", storage_src))
-        and bool(del_body)
-        and "daily_usage_summary" in del_body
-        and (
-            "runNonExclusiveWriteTx" in del_body
-            or "invalidateArchiveMetaExclusiveLocked" in del_body
-            or "dataVersionCounter" in del_body
-        )
-    ),
+    "passed": check_storage_rollup_and_seqlock(storage_src, del_body),
     "detail": "DB_VERSION=1 kept, deleteMovementsOlderThan updates daily_usage_summary and bumps dataVersion",
 })
 
@@ -57,11 +49,6 @@ checks.append({
     "detail": f"Dispatchers.IO={'Dispatchers.IO' in prune_body}; {ce_detail}",
 })
 
-ok_test, out_test = run_dev(ws, "test")
-checks.append({
-    "name": "unit_tests_pass",
-    "passed": ok_test,
-    "detail": out_test.splitlines()[-1] if out_test else "",
-})
+checks.append(check_unit_tests(ws))
 
 emit_result(checks)
