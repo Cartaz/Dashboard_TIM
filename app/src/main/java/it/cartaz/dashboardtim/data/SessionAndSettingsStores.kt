@@ -91,6 +91,14 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         }
     }
 
+    override fun updateIfPresent(transform: (SavedSession) -> SavedSession): Boolean = synchronized(lock) {
+        val current = loadSession()
+        if (!current.hasToken() && current.refreshToken.isEmpty()) return false
+        val updated = transform(current)
+        if (updated != current) saveSession(updated)
+        true
+    }
+
     /** Deletes `session.enc` and resets the in-memory cache (safe on background IO threads). */
     fun clearSessionFileOnly() {
         synchronized(lock) {

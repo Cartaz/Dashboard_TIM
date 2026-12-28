@@ -7,6 +7,7 @@ import it.cartaz.dashboardtim.core.DateRanges
 import it.cartaz.dashboardtim.core.ParsedMovements
 import it.cartaz.dashboardtim.core.RenewalDetection
 import it.cartaz.dashboardtim.core.RenewalEvent
+import it.cartaz.dashboardtim.core.SavedSession
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SyncResult
 import it.cartaz.dashboardtim.core.TimDefaults
@@ -97,6 +98,7 @@ object SyncService {
         }
 
         var saved = sessionStore.loadSession()
+        val hadSessionAtStart = saved.hasToken() || saved.refreshToken.isNotEmpty()
         val now = TimOAuth.nowEpochSec()
         if (saved.hasToken() && !saved.accessExpired(now)) {
             onProgress("Connessione rapida alle API MyTIM…")
@@ -110,20 +112,50 @@ object SyncService {
                 // MyTIM rotates refresh tokens and rejects a used one: the widget worker and the
                 // app must never spend the same token twice.
                 // NonCancellable: once TIM has rotated the refresh token, the new one must be
-                // saved even if this sync is cancelled meanwhile (the old one is already dead).
-                saved = withContext(NonCancellable) { RENEW_LOCK.withLock {
-                    val current = sessionStore.loadSession()
-                    if (current.hasToken() && current.authToken != staleToken && !current.accessExpired(now)) {
-                        current // renewed meanwhile by another sync
-                    } else {
-                        TimOAuth.refresh(current.refreshToken).toSession(current)
-                            .also { sessionStore.saveSession(it) }
+                // saved even if this sync is cancelled meanwhile (the old one is already dead),
+                // unless the user concurrently disconnected (updateIfPresent guards against resurrection).
+                var disconnected = false
+                val renewed = withContext(NonCancellable) {
+                    RENEW_LOCK.withLock {
+                        val current = sessionStore.loadSession()
+                        when {
+                            !current.hasToken() && current.refreshToken.isEmpty() -> {
+                                disconnected = true
+                                null
+                            }
+                            current.hasToken() && current.authToken != staleToken && !current.accessExpired(now) ->
+                                current // renewed meanwhile by another sync
+                            !current.hasRefreshToken(now) -> null // refresh token cleared by another sync: fall through to SSO
+                            else -> {
+                                val tokens = TimOAuth.refresh(current.refreshToken)
+                                var updatedSession: SavedSession? = null
+                                val kept = sessionStore.updateIfPresent { latest ->
+                                    tokens.toSession(latest).also { updatedSession = it }
+                                }
+                                if (kept) {
+                                    updatedSession
+                                } else {
+                                    disconnected = true
+                                    null
+                                }
+                            }
+                        }
                     }
-                } }
-                syncWith(saved.authToken)?.let { return it }
+                }
+                if (disconnected) return SyncOutcome.NeedsInteractiveLogin
+                if (renewed != null) {
+                    saved = renewed
+                    syncWith(saved.authToken)?.let { return it }
+                }
             } catch (_: DashboardError.Auth) {
-                saved = sessionStore.loadSession().copy(refreshToken = "", refreshExpiresAt = 0L)
-                sessionStore.saveSession(saved)
+                var clearedSession = saved.copy(refreshToken = "", refreshExpiresAt = 0L)
+                val kept = withContext(NonCancellable) {
+                    sessionStore.updateIfPresent { latest ->
+                        latest.copy(refreshToken = "", refreshExpiresAt = 0L).also { clearedSession = it }
+                    }
+                }
+                if (!kept) return SyncOutcome.NeedsInteractiveLogin
+                saved = clearedSession
             } catch (e: DashboardError) {
                 return SyncOutcome.Failure(e)
             }
@@ -136,7 +168,15 @@ object SyncService {
             return SyncOutcome.Failure(e)
         } ?: return SyncOutcome.NeedsInteractiveLogin
 
-        sessionStore.saveSession(refreshed.toSession(saved))
+        val persisted = withContext(NonCancellable) {
+            if (hadSessionAtStart) {
+                sessionStore.updateIfPresent { latest -> refreshed.toSession(latest) }
+            } else {
+                sessionStore.saveSession(refreshed.toSession(saved))
+                true
+            }
+        }
+        if (!persisted) return SyncOutcome.NeedsInteractiveLogin
         return syncWith(refreshed.accessToken) ?: SyncOutcome.NeedsInteractiveLogin
     }
 
@@ -566,21 +606,21 @@ object SyncService {
         msisdn: String,
         now: LocalDateTime,
     ) {
-        // Keep refresh token and expiry times: only the token in use and the line change here.
-        val current = sessionStore.loadSession()
-        // Disconnected while this sync was running: don't bring the session back.
-        if (!current.hasToken() && current.refreshToken.isEmpty()) return
         val normalizedToken = authToken.trim()
         val normalizedMsisdn = msisdn.trim()
-        // Skip KeyStore encrypt + disk rewrite on routine syncs when token and line did not change.
-        if (current.authToken == normalizedToken && current.msisdn == normalizedMsisdn) return
-        sessionStore.saveSession(
-            current.copy(
-                authToken = normalizedToken,
-                msisdn = normalizedMsisdn,
-                updatedAt = now.format(ISO_DT_FMT),
-            ),
-        )
+        // Keep refresh token and expiry times; skip KeyStore encrypt + disk rewrite if unchanged
+        // and never resurrect a session cleared concurrently by disconnect.
+        sessionStore.updateIfPresent { current ->
+            if (current.authToken == normalizedToken && current.msisdn == normalizedMsisdn) {
+                current
+            } else {
+                current.copy(
+                    authToken = normalizedToken,
+                    msisdn = normalizedMsisdn,
+                    updatedAt = now.format(ISO_DT_FMT),
+                )
+            }
+        }
     }
 
     /**

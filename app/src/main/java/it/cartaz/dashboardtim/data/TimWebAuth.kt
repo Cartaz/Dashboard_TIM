@@ -7,18 +7,22 @@ import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.TimDefaults
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
 
 /**
  * Android WebView + CookieManager helpers for MyTIM authentication and silent SSO token refresh.
@@ -36,9 +40,9 @@ object TimWebAuth {
     /**
      * Drops only the `authToken` cookie (both host-only and `.tim.it` scoped), leaving SSO
      * cookies untouched so a valid SSO session can mint a fresh token automatically.
-     * Invokes [onComplete] once Chromium's cookie store acknowledges all deletions.
+     * Suspends until Chromium's cookie store acknowledges all deletions and flushes off Main Thread.
      */
-    fun clearAuthTokenCookies(onComplete: () -> Unit) {
+    suspend fun clearAuthTokenCookies() {
         val cm = CookieManager.getInstance()
         val expiredBase = "$TOKEN_COOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/"
         val operations = buildList {
@@ -52,14 +56,18 @@ object TimWebAuth {
             add("https://tim.it" to "$expiredBase; Domain=.tim.it")
         }
 
-        val remaining = AtomicInteger(operations.size)
-        for ((url, cookie) in operations) {
-            cm.setCookie(url, cookie) {
-                if (remaining.decrementAndGet() == 0) {
-                    cm.flush()
-                    onComplete()
+        suspendCancellableCoroutine { cont ->
+            val remaining = AtomicInteger(operations.size)
+            for ((url, cookie) in operations) {
+                cm.setCookie(url, cookie) {
+                    if (remaining.decrementAndGet() == 0 && cont.isActive) {
+                        cont.resume(Unit)
+                    }
                 }
             }
+        }
+        withContext(Dispatchers.IO) {
+            cm.flush()
         }
     }
 
@@ -87,20 +95,42 @@ object TimWebAuth {
         return null
     }
 
-    fun isLoggedInTrafficUrl(url: String?, host: String = TimDefaults.MYTIM_HOST): Boolean {
-        if (url.isNullOrBlank()) return false
-        return url.contains(host) &&
-            !url.contains("authorize/login") &&
-            !url.contains("login-token")
+    private fun parseHttpsUri(url: String?): URI? {
+        if (url.isNullOrBlank()) return null
+        val uri = try {
+            URI(url.trim())
+        } catch (_: Exception) {
+            return null
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return null
+        if (uri.host.isNullOrBlank()) return null
+        return uri
     }
 
-    fun isLoginRedirectUrl(url: String?): Boolean =
-        url != null && url.contains("authorize/login")
+    fun isLoggedInTrafficUrl(url: String?, host: String = TimDefaults.MYTIM_HOST): Boolean {
+        val uri = parseHttpsUri(url) ?: return false
+        if (!uri.host.equals(host, ignoreCase = true)) return false
+        val path = uri.path.orEmpty().lowercase()
+        return !path.contains("authorize/login") && !path.contains("login-token")
+    }
+
+    fun isLoginRedirectUrl(url: String?): Boolean {
+        val uri = parseHttpsUri(url) ?: return false
+        val h = uri.host.lowercase()
+        if (h != "tim.it" && !h.endsWith(".tim.it")) return false
+        return uri.path.orEmpty().lowercase().contains("authorize/login")
+    }
 
     /** Blocks non-http(s) schemes (like `mytim://` or `intent://`) so login stays inside WebView. */
     fun shouldBlockNavigation(uri: Uri?): Boolean {
         val scheme = uri?.scheme?.lowercase() ?: return false
         return scheme != "http" && scheme != "https" && scheme != "about"
+    }
+
+    private sealed interface SilentOutcome {
+        data class Callback(val callback: TimOAuth.Callback) : SilentOutcome
+        data class NetworkError(val message: String) : SilentOutcome
+        data object LoginFormShown : SilentOutcome
     }
 
     /**
@@ -116,15 +146,13 @@ object TimWebAuth {
         context: Context,
         timeoutSeconds: Long = TimDefaults.SILENT_REFRESH_TIMEOUT_SECONDS,
     ): TimOAuth.Tokens? {
-        val deadlineMs = System.currentTimeMillis() + timeoutSeconds * 1000L
         val pkce = TimOAuth.Pkce.create()
         var webView: WebView? = null
-        val callback = AtomicReference<TimOAuth.Callback?>(null)
-        val loginFormSinceMs = AtomicLong(0L)
-        val networkError = AtomicBoolean(false)
+        var loginFormTimeoutRunnable: Runnable? = null
+        val outcome = CompletableDeferred<SilentOutcome>()
         val pageFinished = AtomicBoolean(false)
 
-        try {
+        val result: SilentOutcome? = try {
             withContext(Dispatchers.Main) {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
@@ -135,7 +163,14 @@ object TimWebAuth {
                 wv.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    blockNetworkImage = true
                     userAgentString = sanitizeUserAgent(userAgentString)
+                }
+                val cancelLoginGrace = {
+                    loginFormTimeoutRunnable?.let { wv.removeCallbacks(it) }
+                    loginFormTimeoutRunnable = null
                 }
                 wv.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
@@ -144,7 +179,8 @@ object TimWebAuth {
                     ): Boolean {
                         val next = request?.url?.toString()
                         TimOAuth.parseCallback(next)?.let {
-                            callback.compareAndSet(null, it)
+                            cancelLoginGrace()
+                            outcome.complete(SilentOutcome.Callback(it))
                             return true
                         }
                         return shouldBlockNavigation(request?.url)
@@ -152,9 +188,10 @@ object TimWebAuth {
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         pageFinished.set(false)
+                        cancelLoginGrace()
                         TimOAuth.parseCallback(url)?.let {
                             view?.stopLoading()
-                            callback.compareAndSet(null, it)
+                            outcome.complete(SilentOutcome.Callback(it))
                         }
                     }
 
@@ -164,61 +201,96 @@ object TimWebAuth {
                         error: WebResourceError?,
                     ) {
                         if (request?.isForMainFrame == true && !TimOAuth.isRedirect(request.url?.toString())) {
-                            networkError.set(true)
+                            cancelLoginGrace()
+                            outcome.complete(
+                                SilentOutcome.NetworkError(
+                                    "Il sito ${TimDefaults.MYTIM_HOST} non risponde da questa connessione: riprova più tardi o cambia rete.",
+                                ),
+                            )
+                        }
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?,
+                    ) {
+                        val status = errorResponse?.statusCode ?: return
+                        if (request?.isForMainFrame == true &&
+                            status >= 500 &&
+                            !TimOAuth.isRedirect(request.url?.toString())
+                        ) {
+                            cancelLoginGrace()
+                            outcome.complete(
+                                SilentOutcome.NetworkError(
+                                    "Risposta HTTP $status da ${TimDefaults.MYTIM_HOST}: riprova più tardi.",
+                                ),
+                            )
                         }
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         pageFinished.set(true)
+                        cancelLoginGrace()
                         if (isLoginRedirectUrl(url)) {
-                            loginFormSinceMs.compareAndSet(0L, System.currentTimeMillis())
-                        } else {
-                            loginFormSinceMs.set(0L)
+                            // Give auto-submitting SSO forms a short grace period before giving up.
+                            val r = Runnable { outcome.complete(SilentOutcome.LoginFormShown) }
+                            loginFormTimeoutRunnable = r
+                            wv.postDelayed(r, LOGIN_FORM_GRACE_MS)
                         }
                     }
                 }
                 wv.loadUrl(pkce.authorizeUrl())
             }
 
-            while (callback.get() == null) {
-                if (networkError.get()) {
-                    throw DashboardError.Api(
-                        "Il sito ${TimDefaults.MYTIM_HOST} non risponde da questa connessione: riprova più tardi o cambia rete.",
-                    )
-                }
-                val now = System.currentTimeMillis()
-                if (now >= deadlineMs) {
-                    // Still loading: the connection is too slow, not a login problem.
-                    if (!pageFinished.get()) {
-                        throw DashboardError.Api("MyTIM risponde troppo lentamente: riprova più tardi.")
-                    }
-                    return null
-                }
-                val since = loginFormSinceMs.get()
-                // The login form stayed on screen: SSO is gone and nobody can type the password.
-                if (since != 0L && now - since >= LOGIN_FORM_GRACE_MS) return null
-                delay(150L)
+            withTimeoutOrNull(timeoutSeconds * 1000L) {
+                outcome.await()
             }
         } finally {
             withContext(Dispatchers.Main.immediate + NonCancellable) {
-                runCatching {
+                try {
+                    loginFormTimeoutRunnable?.let { webView?.removeCallbacks(it) }
+                    loginFormTimeoutRunnable = null
                     webView?.apply {
                         stopLoading()
+                        webViewClient = WebViewClient()
                         clearHistory()
                         removeAllViews()
                         destroy()
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                }
+            }
+            withContext(Dispatchers.IO + NonCancellable) {
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
                 }
             }
         }
 
-        return when (val cb = callback.get()) {
-            is TimOAuth.Callback.Code -> try {
-                TimOAuth.exchangeCode(cb.code, pkce)
-            } catch (_: DashboardError.Auth) {
+        return when (result) {
+            is SilentOutcome.Callback -> when (val cb = result.callback) {
+                is TimOAuth.Callback.Code -> try {
+                    TimOAuth.exchangeCode(cb.code, pkce)
+                } catch (_: DashboardError.Auth) {
+                    null
+                }
+                is TimOAuth.Callback.Error -> null
+            }
+            is SilentOutcome.NetworkError -> throw DashboardError.Api(result.message)
+            SilentOutcome.LoginFormShown -> null
+            null -> {
+                // Still loading: the connection is too slow, not a login problem.
+                if (!pageFinished.get()) {
+                    throw DashboardError.Api("MyTIM risponde troppo lentamente: riprova più tardi.")
+                }
                 null
             }
-            else -> null
         }
     }
 

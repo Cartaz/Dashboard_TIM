@@ -27,13 +27,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,8 +46,10 @@ import it.cartaz.dashboardtim.data.TimOAuth
 import it.cartaz.dashboardtim.data.TimWebAuth
 import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Interactive MyTIM WebView login screen.
@@ -71,7 +73,8 @@ fun MyTimLoginScreen(
     var currentUrl by remember { mutableStateOf("") }
     var captured by remember { mutableStateOf(false) }
     var exchanging by remember { mutableStateOf(false) }
-    var legacyMode by remember { mutableStateOf(false) }
+    var legacyMode by rememberSaveable { mutableStateOf(false) }
+    var legacyReady by rememberSaveable { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val pkce = remember { TimOAuth.Pkce.create() }
     val scope = rememberCoroutineScope()
@@ -87,8 +90,10 @@ fun MyTimLoginScreen(
 
     fun startLegacyFlow() {
         if (legacyMode || captured) return
-        TimWebAuth.clearAuthTokenCookies {
-            legacyMode = true
+        legacyMode = true
+        scope.launch {
+            TimWebAuth.clearAuthTokenCookies()
+            legacyReady = true
             webViewRef?.loadUrl(TimDefaults.MYTIM_TRAFFIC_URL)
         }
     }
@@ -108,7 +113,7 @@ fun MyTimLoginScreen(
                     }
                     exchanging = false
                     if (tokens != null) {
-                        CookieManager.getInstance().flush()
+                        withContext(Dispatchers.IO) { CookieManager.getInstance().flush() }
                         captured = true
                         onTokensCaptured(tokens)
                     } else {
@@ -120,9 +125,9 @@ fun MyTimLoginScreen(
         }
     }
 
-    // Legacy fallback: poll the website's authToken cookie once the traffic page is reached.
-    LaunchedEffect(legacyMode) {
-        if (!legacyMode) return@LaunchedEffect
+    // Legacy fallback: poll the website's authToken cookie once cookies are cleared and traffic page loads.
+    LaunchedEffect(legacyMode, legacyReady) {
+        if (!legacyMode || !legacyReady) return@LaunchedEffect
         while (!captured) {
             delay(450L)
             val url = webViewRef?.url ?: currentUrl
@@ -134,27 +139,12 @@ fun MyTimLoginScreen(
                     val finalToken = TimWebAuth.readAuthTokenCookie()
                         ?.takeIf { it.isNotEmpty() && it != previousToken }
                         ?: firstToken
-                    CookieManager.getInstance().flush()
+                    withContext(Dispatchers.IO) { CookieManager.getInstance().flush() }
                     captured = true
                     onTokensCaptured(TimOAuth.Tokens.cookieOnly(finalToken))
                     break
                 }
             }
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            runCatching {
-                webViewRef?.apply {
-                    stopLoading()
-                    clearHistory()
-                    clearCache(false)
-                    removeAllViews()
-                    destroy()
-                }
-            }
-            webViewRef = null
         }
     }
 
@@ -230,6 +220,8 @@ fun MyTimLoginScreen(
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
+                        allowFileAccess = false
+                        allowContentAccess = false
                         loadWithOverviewMode = true
                         useWideViewPort = true
                         setSupportZoom(true)
@@ -276,7 +268,22 @@ fun MyTimLoginScreen(
                         }
                     }
                     webViewRef = this
-                    loadUrl(pkce.authorizeUrl())
+                    loadUrl(if (legacyMode) TimDefaults.MYTIM_TRAFFIC_URL else pkce.authorizeUrl())
+                }
+            },
+            onRelease = { wv ->
+                if (webViewRef === wv) webViewRef = null
+                try {
+                    wv.stopLoading()
+                    wv.webViewClient = WebViewClient()
+                    wv.webChromeClient = null
+                    wv.clearHistory()
+                    wv.clearCache(false)
+                    wv.removeAllViews()
+                    wv.destroy()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
                 }
             },
         )
