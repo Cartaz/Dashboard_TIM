@@ -528,8 +528,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     withContext(Dispatchers.IO + NonCancellable) {
                         widgetStatus.markNeedsLogin()
                         SyncScheduler.cancelPeriodicSync(app)
+                        MonthlyUsageWidgetProvider.refreshAll(app)
                     }
-                    MonthlyUsageWidgetProvider.refreshAll(app)
                 }
                 is SyncOutcome.Failure -> finishSyncError(outcome.error)
             }
@@ -704,6 +704,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun finishSyncError(err: DashboardError) {
+        _state.update { it.copy(syncing = false, syncStatusText = "") }
+        showToast("Sincronizzazione non riuscita", err.message, isError = true)
         withContext(Dispatchers.IO + NonCancellable) {
             if (err is DashboardError.Auth) {
                 widgetStatus.markNeedsLogin()
@@ -711,10 +713,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             } else {
                 widgetStatus.markSyncError(err.message)
             }
+            MonthlyUsageWidgetProvider.refreshAll(app)
         }
-        _state.update { it.copy(syncing = false, syncStatusText = "") }
-        MonthlyUsageWidgetProvider.refreshAll(app)
-        showToast("Sincronizzazione non riuscita", err.message, isError = true)
     }
 
     fun openSettings() {
