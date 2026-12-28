@@ -677,7 +677,7 @@ private fun KpiGridCard(
     lastRenewalLabel: String,
 ) {
     val isOver = summary.isOverLimit()
-    val projOver = isCycle && summary.elapsedDays > 0 && summary.projectedTotalGb() > summary.limitGb
+    val projOver = isCycle && summary.isProjectedOverLimit()
 
     val avgVal = "${VolumeParser.formatGb(summary.avgDailyGb(), 2)}/g"
     val budgetSub = "Budget: ${VolumeParser.formatGb(summary.idealDailyBudgetGb(), 2)}/g"

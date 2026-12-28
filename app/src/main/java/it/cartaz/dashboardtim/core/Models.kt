@@ -111,6 +111,8 @@ data class PeriodSummary(
         return avgDailyGb() * totalDays.toDouble()
     }
 
+    fun isProjectedOverLimit(): Boolean = elapsedDays > 0 && projectedTotalGb() > limitGb
+
     fun isStale(hasData: Boolean, today: LocalDate = LocalDate.now()): Boolean =
         hasData && phase == PeriodPhase.CURRENT && dataThrough.isBefore(today)
 }

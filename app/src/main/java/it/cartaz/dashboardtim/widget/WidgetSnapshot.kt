@@ -91,7 +91,7 @@ data class WidgetSnapshot(
                 avgDailyGb = summary.avgDailyGb(),
                 dailyAllowanceGb = summary.dailyAllowanceRemainingGb(),
                 projectedTotalGb = summary.projectedTotalGb(),
-                projectedOverLimit = summary.elapsedDays > 0 && summary.projectedTotalGb() > summary.limitGb,
+                projectedOverLimit = summary.isProjectedOverLimit(),
                 idealDailyBudgetGb = summary.idealDailyBudgetGb(),
                 elapsedDays = summary.elapsedDays,
                 phase = summary.phase,
