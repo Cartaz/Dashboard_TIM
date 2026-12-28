@@ -238,6 +238,9 @@ object SyncService {
         }
 
         class SyncDownloads(
+            val msisdn: String,
+            val profiles: List<String>,
+            val renewalProfiles: List<String>,
             val downloadsJob: CompletableJob,
             val fatalError: AtomicReference<Throwable?>,
             val profileJobs: MutableMap<String, Deferred<Result<DownloadedProfile>>>,
@@ -303,7 +306,35 @@ object SyncService {
                     }
                 }
             }
-            return SyncDownloads(downloadsJob, fatalError, profileJobs, renewalJobs)
+            return SyncDownloads(msisdn, profiles, renewalProfiles, downloadsJob, fatalError, profileJobs, renewalJobs)
+        }
+
+        suspend fun awaitAndCommit(
+            downloads: SyncDownloads,
+            lineReplaced: Boolean,
+            beforeCommit: suspend () -> Unit = {},
+        ): SyncResult = try {
+            beforeCommit()
+            commitDownloadedData(
+                storage = storage,
+                msisdn = downloads.msisdn,
+                lineReplaced = lineReplaced,
+                profiles = downloads.profiles,
+                profileJobs = downloads.profileJobs,
+                renewalProfiles = downloads.renewalProfiles,
+                renewalJobs = downloads.renewalJobs,
+                fatalError = downloads.fatalError,
+                now = now,
+                todayIso = todayIso,
+                accountMetadataRefreshed = true,
+                onCancelOthers = { downloads.cancelAll() },
+                onProgress = onProgress,
+            )
+        } catch (t: Throwable) {
+            downloads.cancelAll()
+            throw t
+        } finally {
+            downloads.finish()
         }
 
         suspend fun fetchDefaultLine(lines: List<SimLine>): SyncResult {
@@ -322,28 +353,7 @@ object SyncService {
                     },
                 )
                 val downloads = launchSyncJobs(msisdn, profiles, renewalProfiles, shortcut)
-                try {
-                    commitDownloadedData(
-                        storage = storage,
-                        msisdn = msisdn,
-                        lineReplaced = true,
-                        profiles = profiles,
-                        profileJobs = downloads.profileJobs,
-                        renewalProfiles = renewalProfiles,
-                        renewalJobs = downloads.renewalJobs,
-                        fatalError = downloads.fatalError,
-                        now = now,
-                        todayIso = todayIso,
-                        accountMetadataRefreshed = true,
-                        onCancelOthers = { downloads.cancelAll() },
-                        onProgress = onProgress,
-                    )
-                } catch (t: Throwable) {
-                    downloads.cancelAll()
-                    throw t
-                } finally {
-                    downloads.finish()
-                }
+                awaitAndCommit(downloads, lineReplaced = true)
             }
         }
 
@@ -399,29 +409,9 @@ object SyncService {
                 }
 
                 if (lines.any { it.msisdn == speculativeMsisdn }) {
-                    return@supervisorScope try {
+                    return@supervisorScope awaitAndCommit(downloads, lineReplaced = false) {
                         storage.upsertSimLines(lines)
                         saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
-                        commitDownloadedData(
-                            storage = storage,
-                            msisdn = speculativeMsisdn,
-                            lineReplaced = false,
-                            profiles = specProfiles,
-                            profileJobs = downloads.profileJobs,
-                            renewalProfiles = specRenewalProfiles,
-                            renewalJobs = downloads.renewalJobs,
-                            fatalError = downloads.fatalError,
-                            now = now,
-                            todayIso = todayIso,
-                            accountMetadataRefreshed = true,
-                            onCancelOthers = { downloads.cancelAll() },
-                            onProgress = onProgress,
-                        )
-                    } catch (t: Throwable) {
-                        downloads.cancelAll()
-                        throw t
-                    } finally {
-                        downloads.finish()
                     }
                 }
 
