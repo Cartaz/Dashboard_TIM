@@ -21,7 +21,7 @@ App Android nativa (**Kotlin + Jetpack Compose + Home Screen Widget**) per tener
 
 ## Build e installazione
 
-Richiede **JDK 17+** (consigliato JDK 17–21) e Android SDK (API 35).
+Richiede **JDK 17–21** e Android SDK (API 35).
 
 ```bash
 ./gradlew testDebugUnitTest
@@ -30,7 +30,6 @@ Richiede **JDK 17+** (consigliato JDK 17–21) e Android SDK (API 35).
 
 L'APK pronto da installare viene generato in (`assembleRelease` firma di default con il debug keystore per sideload personale):
 - `app/build/outputs/apk/release/app-release.apk`
-- `app/build/outputs/apk/debug/app-debug.apk`
 
 Per installare direttamente sul Pixel collegato via USB (con Debug USB attivo):
 

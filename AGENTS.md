@@ -8,8 +8,8 @@ Use `./scripts/dev` for all Gradle operations: it auto-resolves JDK 17–21 (`JA
 
 | Command | Scope | Speed tier | When to use |
 |---|---|---|---|
-| `./scripts/dev typecheck` | `compileDebugKotlin` + `compileDebugUnitTestKotlin` | Fastest (~1s warm) | Tight compile/type feedback while editing |
-| `./scripts/dev test [filter]` | `testDebugUnitTest` (optional class/method filter, e.g. `SummaryBuilderTest`) | Very fast (~1–3s warm) | Inner edit-test loop |
+| `./scripts/dev typecheck` | `compileDebugKotlin` + `compileDebugUnitTestKotlin` + invariants | Fastest (~1s warm) | Tight compile/type feedback while editing |
+| `./scripts/dev test [filter]` | `testDebugUnitTest` + invariants (optional class/method filter, e.g. `SummaryBuilderTest`) | Very fast (~1–3s warm) | Inner edit-test loop |
 | `./scripts/dev debug` | `assembleDebug` | Fast (~2–3s warm) | Verify debug APK packaging/resources |
 | `./scripts/dev lint` | `lintDebug` + XML error/warning summary | Medium (~10–20s) | Check Android Lint issues |
 | `./scripts/dev verify` | `assembleDebug lintDebug testDebugUnitTest` + invariants | Full gate (~10–20s) | Final verification before commit |
