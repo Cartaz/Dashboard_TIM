@@ -9,7 +9,6 @@ import it.cartaz.dashboardtim.core.ChartPoint
 import it.cartaz.dashboardtim.core.DailyRowItem
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DateRanges
-import it.cartaz.dashboardtim.core.PeriodPhase
 import it.cartaz.dashboardtim.core.PeriodSummary
 import it.cartaz.dashboardtim.core.PresetMode
 import it.cartaz.dashboardtim.core.RenewalDetection
@@ -30,6 +29,7 @@ import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,7 +50,10 @@ data class ToastBanner(
 )
 
 data class DashboardUiState(
-    val settings: AppSettings = AppSettings(),
+    val settings: AppSettings,
+    val startDate: LocalDate,
+    val endDate: LocalDate,
+    val summary: PeriodSummary,
     val msisdn: String = "",
     val simLines: List<SimLine> = emptyList(),
     val hasSession: Boolean = false,
@@ -62,19 +65,9 @@ data class DashboardUiState(
     val storageError: String? = null,
     val presetMode: PresetMode = PresetMode.CYCLE,
     val cycleOffset: Int = 0,
-    val startDate: LocalDate = LocalDate.now(),
-    val endDate: LocalDate = LocalDate.now(),
     val sortMode: SortMode = SortMode.DATE_DESC,
     val hideZeroDays: Boolean = false,
     val selectedDayIso: String = "",
-    val summary: PeriodSummary = SummaryBuilder.buildPeriodSummaryFromMap(
-        LocalDate.now(),
-        LocalDate.now(),
-        TimDefaults.DEFAULT_MONTHLY_LIMIT_GB,
-        emptyMap(),
-        LocalDate.now(),
-        null,
-    ),
     val rows: List<DailyRowItem> = emptyList(),
     val chartPoints: List<ChartPoint> = emptyList(),
     val syncing: Boolean = false,
@@ -82,10 +75,10 @@ data class DashboardUiState(
     val showLoginScreen: Boolean = false,
     val showSettings: Boolean = false,
     val showCustomRangeDialog: Boolean = false,
+    val initialLoadDone: Boolean = false,
     val toast: ToastBanner? = null,
 ) {
-    fun isStale(today: LocalDate = LocalDate.now()): Boolean =
-        hasData && summary.phase == PeriodPhase.CURRENT && summary.dataThrough.isBefore(today)
+    fun isStale(today: LocalDate = LocalDate.now()): Boolean = summary.isStale(hasData, today)
 }
 
 class DashboardViewModel(application: Application) : AndroidViewModel(application) {
@@ -96,41 +89,172 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     private val settingsStore = app.settingsStore
     private val widgetStatus = app.widgetStatusStore
 
-    private val _state = MutableStateFlow(DashboardUiState())
+    // Zero synchronous disk I/O or JSON parsing on the Main Thread during Activity creation.
+    private val _state = MutableStateFlow(initialUiState(AppSettings()))
     val state: StateFlow<DashboardUiState> = _state.asStateFlow()
+
+    private data class LoadSignature(
+        val dataVersion: Long,
+        val settings: AppSettings,
+        val hasSession: Boolean,
+        val sessionMsisdn: String,
+        val presetMode: PresetMode,
+        val startDate: LocalDate,
+        val endDate: LocalDate,
+        val today: LocalDate,
+    )
+
+    private data class CachedFormattedRows(
+        val summary: PeriodSummary,
+        val today: LocalDate,
+        val entries: List<FormattedRowEntry>,
+    )
+
+    private data class FormattedRowEntry(
+        val day: LocalDate,
+        val totalBytes: Long,
+        val item: DailyRowItem,
+    )
 
     private var syncJob: Job? = null
     private var refreshJob: Job? = null
+    private var saveSettingsJob: Job? = null
+    private var disconnectJob: Job? = null
     private var toastSeq: Long = 0L
-    private var pendingForceLoginFullHistory: Boolean = false
+    private var lastLoadedSignature: LoadSignature? = null
+    private var lastRefreshStartedDataVersion: Long = -1L
+    private var cachedFormattedRows: CachedFormattedRows? = null
+
+    private fun buildRowsCached(
+        summary: PeriodSummary,
+        today: LocalDate,
+        sortMode: SortMode,
+        hideZeroDays: Boolean,
+    ): List<DailyRowItem> {
+        val cached = cachedFormattedRows?.takeIf { it.summary === summary && it.today == today }
+            ?: run {
+                val baseItems = SummaryBuilder.buildDailyRowItems(summary, today, SortMode.DATE_ASC, false)
+                val days = summary.days
+                val entries = ArrayList<FormattedRowEntry>(baseItems.size)
+                for (i in baseItems.indices) {
+                    val d = days[i]
+                    entries.add(FormattedRowEntry(day = d.day, totalBytes = d.totalBytes, item = baseItems[i]))
+                }
+                CachedFormattedRows(summary, today, entries).also { cachedFormattedRows = it }
+            }
+        val filtered = ArrayList<FormattedRowEntry>(cached.entries.size)
+        for (e in cached.entries) {
+            if (!hideZeroDays || e.totalBytes > 0L) filtered.add(e)
+        }
+        when (sortMode) {
+            SortMode.DATE_ASC -> Unit // summary.days is already chronological ascending
+            SortMode.DATE_DESC -> filtered.reverse()
+            SortMode.USAGE_DESC -> filtered.sortWith { a, b ->
+                val cmp = b.totalBytes.compareTo(a.totalBytes)
+                if (cmp != 0) cmp else b.day.compareTo(a.day)
+            }
+        }
+        val out = ArrayList<DailyRowItem>(filtered.size)
+        for (e in filtered) out.add(e.item)
+        return out
+    }
 
     init {
-        val loadedSettings = settingsStore.load()
-        val today = LocalDate.now()
-        val (start, end) = DateRanges.billingCycleForDate(today, loadedSettings.renewalDay, 0)
-        _state.update {
-            it.copy(
-                settings = loadedSettings,
-                startDate = start,
-                endDate = end,
-            )
+        refreshFromStorage(updateWidgets = false)
+    }
+
+    /** Called from Activity.onStart(): avoids cancelling an identical in-flight cold-start prefetch. */
+    fun onForeground() {
+        if (refreshJob?.isActive == true && storage.dataVersion() == lastRefreshStartedDataVersion) {
+            return
         }
-        refreshFromStorage()
+        refreshFromStorage(updateWidgets = false)
+    }
+
+    private fun initialUiState(settings: AppSettings): DashboardUiState {
+        val today = LocalDate.now()
+        val (start, end) = DateRanges.billingCycleForDate(today, settings.renewalDay, 0)
+        return DashboardUiState(
+            settings = settings,
+            startDate = start,
+            endDate = end,
+            summary = SummaryBuilder.buildPeriodSummaryFromMap(
+                start, end, settings.monthlyLimitGb, emptyMap(), today, null,
+            ),
+            initialLoadDone = false,
+        )
     }
 
     fun refreshFromStorage(updateWidgets: Boolean = true) {
         // Latest request wins: an older snapshot must never land after a newer one.
         refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            // The background worker may have saved settings (e.g. a detected renewal day).
-            val diskSettings = withContext(Dispatchers.IO) { settingsStore.load() }
-            if (diskSettings != _state.value.settings) applySettingsToState(diskSettings)
+        val startDataVer = storage.dataVersion()
+        lastRefreshStartedDataVersion = startDataVer
+        val initialInputs = _state.value
+        val prevSig = lastLoadedSignature
 
-            val inputs = _state.value
-            val snapshot = withContext(Dispatchers.IO) { readStorageSnapshot(inputs) }
+        refreshJob = viewModelScope.launch {
+            disconnectJob?.join()
+            val today = LocalDate.now()
+            val outcome = withContext(Dispatchers.IO) {
+                val diskSettings = settingsStore.load()
+                val dataVer = storage.dataVersion()
+                // Skip hardware AndroidKeyStore TEE IPC on cold start whenever activeMsisdn is configured.
+                val hasSessionFile = sessionStore.hasSavedSessionFile()
+                val (hasSession, sessionMsisdn) = if (diskSettings.activeMsisdn.isEmpty() && hasSessionFile) {
+                    val s = sessionStore.loadSession()
+                    (s.hasToken() && !widgetStatus.needsLogin) to s.msisdn
+                } else {
+                    (hasSessionFile && !widgetStatus.needsLogin) to ""
+                }
+                val (effectiveStart, effectiveEnd) = if (
+                    initialInputs.presetMode == PresetMode.CYCLE &&
+                    (!initialInputs.initialLoadDone || diskSettings != initialInputs.settings)
+                ) {
+                    DateRanges.billingCycleForDate(today, diskSettings.renewalDay, initialInputs.cycleOffset)
+                } else {
+                    initialInputs.startDate to initialInputs.endDate
+                }
+                val effectiveInputs = initialInputs.copy(
+                    settings = diskSettings,
+                    startDate = effectiveStart,
+                    endDate = effectiveEnd,
+                )
+                val sig = LoadSignature(
+                    dataVersion = dataVer,
+                    settings = diskSettings,
+                    hasSession = hasSession,
+                    sessionMsisdn = sessionMsisdn,
+                    presetMode = effectiveInputs.presetMode,
+                    startDate = effectiveStart,
+                    endDate = effectiveEnd,
+                    today = today,
+                )
+                val dayRolledOver = prevSig != null && prevSig.today != today
+                if (sig == prevSig && effectiveInputs.storageError == null && initialInputs.initialLoadDone) {
+                    Triple(sig, null, dayRolledOver)
+                } else {
+                    val snap = readStorageSnapshot(effectiveInputs, hasSession, sessionMsisdn, today)
+                    Triple(sig, snap, dayRolledOver)
+                }
+            }
+
+            val (sig, snapshot, dayRolledOver) = outcome
+            if (snapshot == null) {
+                if (updateWidgets) {
+                    MonthlyUsageWidgetProvider.refreshAll(app)
+                }
+                return@launch
+            }
+
+            // Drop any previous summary's formatted-row cache so old 365d summaries aren't retained.
+            cachedFormattedRows = null
             // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
             _state.update { cur ->
                 cur.copy(
+                    settings = snapshot.settings,
+                    startDate = snapshot.startDate,
+                    endDate = snapshot.endDate,
                     msisdn = snapshot.msisdn,
                     simLines = snapshot.simLines,
                     hasSession = snapshot.hasSession,
@@ -141,84 +265,74 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     lastRenewalLabel = snapshot.lastRenewalLabel,
                     storageError = snapshot.storageError,
                     summary = snapshot.summary,
+                    initialLoadDone = true,
                     // Sort/filter may have changed while the snapshot was read: rebuild rows from them.
-                    rows = if (cur.sortMode == inputs.sortMode && cur.hideZeroDays == inputs.hideZeroDays) {
+                    rows = if (cur.sortMode == initialInputs.sortMode && cur.hideZeroDays == initialInputs.hideZeroDays) {
                         snapshot.rows
                     } else {
-                        SummaryBuilder.buildDailyRowItems(snapshot.summary, LocalDate.now(), cur.sortMode, cur.hideZeroDays)
+                        SummaryBuilder.buildDailyRowItems(snapshot.summary, today, cur.sortMode, cur.hideZeroDays)
                     },
                     chartPoints = snapshot.chartPoints,
                     selectedDayIso = cur.selectedDayIso.takeIf { iso -> snapshot.rows.any { it.isoDate == iso } }.orEmpty(),
                 )
             }
-            if (updateWidgets) {
+            lastLoadedSignature = if (snapshot.storageError == null) sig else null
+            if (updateWidgets || dayRolledOver) {
                 MonthlyUsageWidgetProvider.refreshAll(app)
             }
         }
     }
 
-    private fun applySettingsToState(settings: AppSettings) {
-        _state.update { cur ->
-            val (start, end) = if (cur.presetMode == PresetMode.CYCLE) {
-                DateRanges.billingCycleForDate(LocalDate.now(), settings.renewalDay, cur.cycleOffset)
-            } else {
-                cur.startDate to cur.endDate
-            }
-            cur.copy(settings = settings, startDate = start, endDate = end)
+    private fun cycleRangeOrCurrent(cur: DashboardUiState, renewalDay: Int): Pair<LocalDate, LocalDate> =
+        if (cur.presetMode == PresetMode.CYCLE) {
+            DateRanges.billingCycleForDate(LocalDate.now(), renewalDay, cur.cycleOffset)
+        } else {
+            cur.startDate to cur.endDate
         }
-    }
 
-    private fun readStorageSnapshot(current: DashboardUiState): DashboardUiState {
-        val today = LocalDate.now()
-        val hasSession = sessionStore.loadSession().hasToken()
+    private fun readStorageSnapshot(
+        current: DashboardUiState,
+        hasSession: Boolean,
+        sessionMsisdn: String,
+        today: LocalDate,
+    ): DashboardUiState {
+        val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
         return try {
-            val simLines = storage.listSimLines()
-            val msisdn = resolveMsisdn(current.settings, simLines)
-            val lastSyncAt = if (msisdn.isNotEmpty()) storage.lastSync(msisdn) else ""
-            val totalCount = if (msisdn.isNotEmpty()) storage.countMovements(msisdn) else 0L
-            val hasData = totalCount > 0L
-            val bounds = if (msisdn.isNotEmpty()) storage.dataDateBounds(msisdn) else (null to null)
-            val lastRenewal = if (msisdn.isNotEmpty()) {
-                storage.renewals(msisdn).firstOrNull()?.let { r ->
-                    val d = DateRanges.parseIsoDate(r.eventDate)?.let(DateRanges::formatDateIt).orEmpty()
-                    "$d · ${r.description}"
-                }.orEmpty()
-            } else {
-                ""
-            }
-            val coveredTo = computeCoveredTo(lastSyncAt, bounds.second)
-            val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
-            val summary = if (msisdn.isNotEmpty()) {
-                storage.buildPeriodSummary(msisdn, current.startDate, current.endDate, limitGb, today, coveredTo)
-            } else {
-                SummaryBuilder.buildPeriodSummaryFromMap(
-                    current.startDate, current.endDate, limitGb, emptyMap(), today, null,
-                )
-            }
-            val rows = SummaryBuilder.buildDailyRowItems(summary, today, current.sortMode, current.hideZeroDays)
-            val chartPoints = SummaryBuilder.buildChartPoints(summary, today)
+            val dbSnap = storage.readDashboardSnapshot(
+                preferredMsisdn = current.settings.activeMsisdn,
+                sessionMsisdn = sessionMsisdn,
+                startDate = current.startDate,
+                endDate = current.endDate,
+                limitGb = limitGb,
+                today = today,
+            )
+            val lastRenewal = dbSnap.latestRenewal?.let { r ->
+                val d = DateRanges.parseIsoDate(r.eventDate)?.let(DateRanges::formatDateIt).orEmpty()
+                "$d · ${r.description}"
+            }.orEmpty()
+            val rows = SummaryBuilder.buildDailyRowItems(dbSnap.summary, today, current.sortMode, current.hideZeroDays)
+            val chartPoints = SummaryBuilder.buildChartPoints(dbSnap.summary, today)
             val selectedIso = if (rows.any { it.isoDate == current.selectedDayIso }) {
                 current.selectedDayIso
             } else {
                 ""
             }
             current.copy(
-                msisdn = msisdn,
-                simLines = simLines,
+                msisdn = dbSnap.msisdn,
+                simLines = dbSnap.simLines,
                 hasSession = hasSession,
-                hasData = hasData,
-                totalMovementsCount = totalCount,
-                dataBounds = bounds,
-                lastSyncAt = lastSyncAt,
+                hasData = dbSnap.totalMovementsCount > 0L,
+                totalMovementsCount = dbSnap.totalMovementsCount,
+                dataBounds = dbSnap.dataBounds,
+                lastSyncAt = dbSnap.lastSyncAt,
                 lastRenewalLabel = lastRenewal,
                 storageError = null,
-                summary = summary,
+                summary = dbSnap.summary,
                 rows = rows,
                 chartPoints = chartPoints,
                 selectedDayIso = selectedIso,
             )
         } catch (e: Exception) {
-            val limitGb = periodLimitGb(current.settings, current.presetMode, current.startDate, current.endDate)
             val emptySummary = SummaryBuilder.buildPeriodSummaryFromMap(
                 current.startDate, current.endDate, limitGb, emptyMap(), today, null,
             )
@@ -236,18 +350,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 selectedDayIso = "",
             )
         }
-    }
-
-    private fun resolveMsisdn(settings: AppSettings, simLines: List<SimLine>): String {
-        if (settings.activeMsisdn.isNotEmpty()) return settings.activeMsisdn
-        val savedMsisdn = sessionStore.loadSession().msisdn
-        if (savedMsisdn.isNotEmpty()) return savedMsisdn
-        return simLines.firstOrNull()?.msisdn.orEmpty()
-    }
-
-    private fun computeCoveredTo(lastSyncAt: String, maxEventDate: LocalDate?): LocalDate? {
-        val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
-        return listOfNotNull(lastSyncDate, maxEventDate).maxOrNull()
     }
 
     private fun periodLimitGb(
@@ -342,7 +444,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val cur = _state.value
         if (cur.sortMode == mode) return
         val today = LocalDate.now()
-        val rows = SummaryBuilder.buildDailyRowItems(cur.summary, today, mode, cur.hideZeroDays)
+        val rows = buildRowsCached(cur.summary, today, mode, cur.hideZeroDays)
         _state.update { it.copy(sortMode = mode, rows = rows) }
     }
 
@@ -350,7 +452,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val cur = _state.value
         val next = !cur.hideZeroDays
         val today = LocalDate.now()
-        val rows = SummaryBuilder.buildDailyRowItems(cur.summary, today, cur.sortMode, next)
+        val rows = buildRowsCached(cur.summary, today, cur.sortMode, next)
         _state.update { it.copy(hideZeroDays = next, rows = rows) }
     }
 
@@ -360,77 +462,85 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    private fun launchSyncJob(fallbackError: String, block: suspend () -> Unit) {
+        syncJob = viewModelScope.launch {
+            try {
+                block()
+            } catch (_: CancellationException) {
+                finishSyncCancelled()
+            } catch (e: DashboardError) {
+                finishSyncError(e)
+            } catch (e: Exception) {
+                finishSyncError(DashboardError.Api(e.message ?: fallbackError))
+            }
+        }
+    }
+
     fun startSync(forceLogin: Boolean = false) {
-        if (_state.value.syncing) {
+        if (_state.value.syncing || syncJob?.isActive == true) {
             showToast("Operazione in corso", "Sincronizzazione già in corso.", isError = true)
             return
         }
 
-        val currentSettings = _state.value.settings
-        val currentMsisdn = _state.value.msisdn
-        pendingForceLoginFullHistory = forceLogin || currentSettings.syncHistoryMonths
-
-        if (forceLogin) {
+        if (forceLogin || widgetStatus.needsLogin) {
             openInteractiveLoginFlow()
             return
         }
 
-        syncJob = viewModelScope.launch {
+        launchSyncJob("Errore imprevisto.") {
+            disconnectJob?.join()
+            saveSettingsJob?.join()
+            val currentSettings = _state.value.settings
+            val currentMsisdn = _state.value.msisdn
+
             _state.update {
                 it.copy(
                     syncing = true,
                     syncStatusText = "Connessione a MyTIM…",
                 )
             }
-            widgetStatus.isSyncing = true
-            MonthlyUsageWidgetProvider.refreshAll(app)
 
             val request = SyncRequest(
                 msisdn = currentMsisdn,
-                fullHistory = pendingForceLoginFullHistory,
-                forceLogin = false,
+                fullHistory = currentSettings.syncHistoryMonths,
             )
 
-            try {
-                val outcome = withContext(Dispatchers.IO) {
-                    SyncService.runAutoSync(
-                        context = app,
-                        storage = storage,
-                        sessionStore = sessionStore,
-                        request = request,
-                    ) { progress ->
-                        _state.update { it.copy(syncStatusText = progress) }
-                    }
+            val outcome = withContext(Dispatchers.IO) {
+                SyncService.runAutoSync(
+                    context = app,
+                    storage = storage,
+                    sessionStore = sessionStore,
+                    request = request,
+                ) { progress ->
+                    _state.update { it.copy(syncStatusText = progress) }
                 }
-                when (outcome) {
-                    is SyncOutcome.Success -> finishSyncSuccess(currentMsisdn, outcome.result)
-                    is SyncOutcome.NeedsInteractiveLogin -> {
-                        _state.update {
-                            it.copy(
-                                syncing = false,
-                                syncStatusText = "",
-                                showLoginScreen = true,
-                            )
-                        }
-                        widgetStatus.isSyncing = false
+            }
+            when (outcome) {
+                is SyncOutcome.Success -> finishSyncSuccess(currentMsisdn, outcome.result)
+                is SyncOutcome.NeedsInteractiveLogin -> {
+                    _state.update {
+                        it.copy(
+                            syncing = false,
+                            syncStatusText = "",
+                            showLoginScreen = true,
+                        )
+                    }
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        widgetStatus.markNeedsLogin()
+                        SyncScheduler.cancelPeriodicSync(app)
                         MonthlyUsageWidgetProvider.refreshAll(app)
                     }
-                    is SyncOutcome.Failure -> finishSyncError(outcome.error)
                 }
-            } catch (_: CancellationException) {
-                finishSyncCancelled()
-            } catch (e: DashboardError) {
-                finishSyncError(e)
-            } catch (e: Exception) {
-                finishSyncError(DashboardError.Api(e.message ?: "Errore imprevisto."))
+                is SyncOutcome.Failure -> finishSyncError(outcome.error)
             }
         }
     }
 
     fun openInteractiveLoginFlow() {
-        if (_state.value.syncing) return
-        pendingForceLoginFullHistory = true
-        syncJob = viewModelScope.launch {
+        if (_state.value.syncing || syncJob?.isActive == true) return
+        launchSyncJob("Errore connessione MyTIM.") {
+            disconnectJob?.join()
+            saveSettingsJob?.join()
             _state.update {
                 it.copy(
                     showSettings = false,
@@ -438,65 +548,66 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     syncStatusText = "Verifica connessione a MyTIM…",
                 )
             }
-            try {
-                withContext(Dispatchers.IO) { TimApiClient.checkMyTimReachable() }
-                _state.update {
-                    it.copy(
-                        syncing = false,
-                        syncStatusText = "",
-                        showLoginScreen = true,
-                    )
-                }
-            } catch (_: CancellationException) {
-                finishSyncCancelled()
-            } catch (e: DashboardError) {
-                finishSyncError(e)
-            } catch (e: Exception) {
-                finishSyncError(DashboardError.Api(e.message ?: "Errore connessione MyTIM."))
+            withContext(Dispatchers.IO) { TimApiClient.checkMyTimReachable() }
+            _state.update {
+                it.copy(
+                    syncing = false,
+                    syncStatusText = "",
+                    showLoginScreen = true,
+                )
             }
         }
     }
 
     fun onWebLoginTokensCaptured(tokens: TimOAuth.Tokens) {
-        val currentMsisdn = _state.value.msisdn
-        val previous = sessionStore.loadSession()
-        val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
-        runCatching { sessionStore.saveSession(session) }
-        val token = session.authToken
+        val token = tokens.accessToken.trim()
 
         _state.update {
             it.copy(
                 showLoginScreen = false,
-                hasSession = true,
                 syncing = true,
                 syncStatusText = "Accesso riuscito! Scarico i consumi…",
             )
         }
-        widgetStatus.isSyncing = true
-        MonthlyUsageWidgetProvider.refreshAll(app)
 
-        syncJob = viewModelScope.launch {
+        launchSyncJob("Errore imprevisto.") {
+            disconnectJob?.join()
+            saveSettingsJob?.join()
+            val currentMsisdn = _state.value.msisdn
+            val savedOk = withContext(Dispatchers.IO + NonCancellable) {
+                val previous = sessionStore.loadSession()
+                val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
+                val persisted = try {
+                    sessionStore.saveSession(session)
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+                if (persisted) {
+                    widgetStatus.needsLogin = false
+                    SyncScheduler.schedulePeriodicSync(
+                        app,
+                        _state.value.settings.autoSyncIntervalHours,
+                        replaceExisting = false,
+                    )
+                }
+                persisted
+            }
+            _state.update { it.copy(hasSession = savedOk) }
+
             val request = SyncRequest(
                 msisdn = currentMsisdn,
                 fullHistory = _state.value.settings.syncHistoryMonths,
-                forceLogin = false,
-                forceFullHistory = pendingForceLoginFullHistory,
             )
-            try {
-                val client = TimApiClient(token)
-                val result = withContext(Dispatchers.IO) {
-                    SyncService.syncWithClient(storage, sessionStore, request, client) { progress ->
-                        _state.update { it.copy(syncStatusText = progress) }
-                    }
+            val client = TimApiClient(token)
+            val result = withContext(Dispatchers.IO) {
+                SyncService.syncWithClient(storage, sessionStore, request, client) { progress ->
+                    _state.update { it.copy(syncStatusText = progress) }
                 }
-                finishSyncSuccess(currentMsisdn, result)
-            } catch (_: CancellationException) {
-                finishSyncCancelled()
-            } catch (e: DashboardError) {
-                finishSyncError(e)
-            } catch (e: Exception) {
-                finishSyncError(DashboardError.Api(e.message ?: "Errore imprevisto."))
             }
+            finishSyncSuccess(currentMsisdn, result)
         }
     }
 
@@ -504,7 +615,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onWebLoginDismissed() {
         _state.update { it.copy(showLoginScreen = false) }
-        MonthlyUsageWidgetProvider.refreshAll(app)
     }
 
     fun cancelSync() {
@@ -517,26 +627,40 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun finishSyncSuccess(previousMsisdn: String, result: SyncResult) {
-        // Start from the saved file: the background worker may have changed it since the app loaded it.
-        val curSettings = runCatching { settingsStore.load() }.getOrDefault(_state.value.settings)
-        val updatedSettings = SyncService.applySyncToSettings(curSettings, previousMsisdn, result)
-        var settingsErr: String? = null
-        if (updatedSettings != curSettings) {
-            try {
-                settingsStore.save(updatedSettings)
-            } catch (e: Exception) {
-                settingsErr = e.message
+    private suspend fun finishSyncSuccess(previousMsisdn: String, result: SyncResult) {
+        val fallbackSettings = _state.value.settings
+        val (updatedSettings, settingsErr) = withContext(Dispatchers.IO + NonCancellable) {
+            // Start from the saved file: the background worker may have changed it since the app loaded it.
+            val curSettings = try {
+                settingsStore.load()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fallbackSettings
             }
+            val updated = SyncService.applySyncToSettings(curSettings, previousMsisdn, result)
+            var err: String? = null
+            if (updated != curSettings) {
+                try {
+                    settingsStore.save(updated)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    err = e.message
+                }
+            }
+            widgetStatus.markSyncSuccess()
+            if (sessionStore.hasSavedSessionFile()) {
+                SyncScheduler.schedulePeriodicSync(
+                    app,
+                    updated.autoSyncIntervalHours,
+                    replaceExisting = false,
+                )
+            }
+            updated to err
         }
-        widgetStatus.markSyncSuccess()
 
-        val cur = _state.value
-        val (nextStart, nextEnd) = if (cur.presetMode == PresetMode.CYCLE) {
-            DateRanges.billingCycleForDate(LocalDate.now(), updatedSettings.renewalDay, cur.cycleOffset)
-        } else {
-            cur.startDate to cur.endDate
-        }
+        val (nextStart, nextEnd) = cycleRangeOrCurrent(_state.value, updatedSettings.renewalDay)
 
         _state.update {
             it.copy(
@@ -572,21 +696,25 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun finishSyncCancelled() {
-        widgetStatus.isSyncing = false
+        val wasWidgetSyncing = widgetStatus.isSyncing
+        if (wasWidgetSyncing) widgetStatus.isSyncing = false
         _state.update { it.copy(syncing = false, syncStatusText = "") }
-        MonthlyUsageWidgetProvider.refreshAll(app)
+        if (wasWidgetSyncing) MonthlyUsageWidgetProvider.refreshAll(app)
         showToast("Sincronizzazione annullata", "Nessun errore.", isError = false)
     }
 
-    private fun finishSyncError(err: DashboardError) {
-        if (err is DashboardError.Auth) {
-            widgetStatus.markNeedsLogin()
-        } else {
-            widgetStatus.markSyncError(err.message)
-        }
+    private suspend fun finishSyncError(err: DashboardError) {
         _state.update { it.copy(syncing = false, syncStatusText = "") }
-        MonthlyUsageWidgetProvider.refreshAll(app)
         showToast("Sincronizzazione non riuscita", err.message, isError = true)
+        withContext(Dispatchers.IO + NonCancellable) {
+            if (err is DashboardError.Auth) {
+                widgetStatus.markNeedsLogin()
+                SyncScheduler.cancelPeriodicSync(app)
+            } else {
+                widgetStatus.markSyncError(err.message)
+            }
+            MonthlyUsageWidgetProvider.refreshAll(app)
+        }
     }
 
     fun openSettings() {
@@ -599,39 +727,68 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun saveSettings(updatedRaw: AppSettings) {
         val updated = updatedRaw.normalized()
-        try {
-            settingsStore.save(updated)
-            SyncScheduler.schedulePeriodicSync(app, updated.autoSyncIntervalHours)
-        } catch (e: Exception) {
-            showToast("Errore salvataggio", e.message ?: "Impossibile salvare.", isError = true)
-            return
-        }
+        val prevSave = saveSettingsJob
+        saveSettingsJob = viewModelScope.launch {
+            prevSave?.join()
+            disconnectJob?.join()
+            val saveErr = withContext(Dispatchers.IO + NonCancellable) {
+                try {
+                    val prevInterval = settingsStore.load().autoSyncIntervalHours
+                    settingsStore.save(updated)
+                    if (updated.autoSyncIntervalHours != prevInterval) {
+                        val interval = if (sessionStore.hasSavedSessionFile() && !widgetStatus.needsLogin) {
+                            updated.autoSyncIntervalHours
+                        } else {
+                            0
+                        }
+                        SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
+                    }
+                    null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e.message ?: "Impossibile salvare."
+                }
+            }
+            if (saveErr != null) {
+                showToast("Errore salvataggio", saveErr, isError = true)
+                return@launch
+            }
 
-        val cur = _state.value
-        val (s, e) = if (cur.presetMode == PresetMode.CYCLE) {
-            DateRanges.billingCycleForDate(LocalDate.now(), updated.renewalDay, cur.cycleOffset)
-        } else {
-            cur.startDate to cur.endDate
+            val (s, e) = cycleRangeOrCurrent(_state.value, updated.renewalDay)
+            _state.update {
+                it.copy(
+                    settings = updated,
+                    startDate = s,
+                    endDate = e,
+                    showSettings = false,
+                )
+            }
+            refreshFromStorage()
+            showToast("Impostazioni salvate", "Le preferenze e il widget sono stati aggiornati.", isError = false)
         }
-        _state.update {
-            it.copy(
-                settings = updated,
-                startDate = s,
-                endDate = e,
-                showSettings = false,
-            )
-        }
-        refreshFromStorage()
-        showToast("Impostazioni salvate", "Le preferenze e il widget sono stati aggiornati.", isError = false)
     }
 
     fun disconnectAccount() {
         // A running sync would otherwise write its token back after the session is cleared.
         cancelSync()
-        sessionStore.clearSession()
-        widgetStatus.markNeedsLogin()
         _state.update { it.copy(hasSession = false) }
-        MonthlyUsageWidgetProvider.refreshAll(app)
+        val prevDisconnect = disconnectJob
+        disconnectJob = viewModelScope.launch {
+            prevDisconnect?.join()
+            withContext(Dispatchers.IO + NonCancellable) {
+                // Clear session file & mark needsLogin BEFORE WorkManager cancel so concurrent
+                // refreshes or periodic-sync checks immediately observe logged-out state.
+                sessionStore.clearSessionFileOnly()
+                widgetStatus.markNeedsLogin()
+                SyncScheduler.cancelAllSyncWork(app)
+                sessionStore.clearWebCookiesOnly()
+            }
+            withContext(Dispatchers.Main.immediate + NonCancellable) {
+                sessionStore.clearWebStorageOnly()
+            }
+            MonthlyUsageWidgetProvider.refreshAll(app)
+        }
         showToast("Sessione scollegata", "Al prossimo aggiornamento verrà richiesto l'accesso.", isError = false)
     }
 
@@ -709,6 +866,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun importDatabaseBackupFrom(inputStream: InputStream) {
         viewModelScope.launch {
             try {
+                disconnectJob?.join()
                 withContext(Dispatchers.IO) {
                     val tmp = File(app.cacheDir, "dashboard-tim-import.db")
                     try {
@@ -717,9 +875,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     } finally {
                         tmp.delete()
                     }
+                    // Importing an archive does not log in: only clear the prompt if a session exists.
+                    if (sessionStore.hasSavedSessionFile() && sessionStore.loadSession().hasToken()) {
+                        widgetStatus.needsLogin = false
+                    }
                 }
-                // Importing an archive does not log in: only clear the prompt if a session exists.
-                if (sessionStore.loadSession().hasToken()) widgetStatus.needsLogin = false
                 refreshFromStorage()
                 showToast(
                     "Archivio importato",

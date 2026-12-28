@@ -1,0 +1,5 @@
+In `DashboardViewModel.kt`, aggiungi un metodo `fun checkConnectionAndNotify()` che:
+1. Imposta `widgetStatus.isSyncing = true` e aggiorna il widget per mostrare che il controllo è in corso.
+2. Verifica in background la raggiungibilità di MyTIM chiamando `TimApiClient.checkMyTimReachable()`.
+3. Mostra un toast `"MyTIM raggiungibile."` in caso di successo oppure un toast di errore in caso di fallimento (senza far crashare l'app), riportando il widget allo stato normale.
+Verifica che compili e superi i test unitari.

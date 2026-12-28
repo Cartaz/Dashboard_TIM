@@ -1,0 +1,5 @@
+Implementa queste tre piccole aggiunte:
+1. Su `SavedSession` in `core/Models.kt`, aggiungi un campo opzionale `val accountLabel: String = ""` serializzato come `"account_label"` in JSON, con unit test di round-trip.
+2. In `UsageStorage.kt`, aggiungi `fun deleteMovementsOlderThan(msisdn: String, beforeIsoDate: String): Int` che rimuove i movimenti con `event_date < beforeIsoDate` per quella SIM e restituisce il numero di righe eliminate da `data_movements`.
+3. In `DashboardViewModel.kt`, aggiungi `fun pruneOldMovements(beforeIsoDate: String)` che esegue la pulizia in background, aggiorna i dati mostrati e notifica il risultato con un toast gestendo eventuali errori senza crash.
+Verifica che il progetto compili e superi i test unitari.

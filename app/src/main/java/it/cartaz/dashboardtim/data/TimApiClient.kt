@@ -2,17 +2,18 @@ package it.cartaz.dashboardtim.data
 
 import it.cartaz.dashboardtim.core.AggrDatiInfo
 import it.cartaz.dashboardtim.core.DashboardError
+import it.cartaz.dashboardtim.core.DateRanges
 import it.cartaz.dashboardtim.core.MovementAccumulator
 import it.cartaz.dashboardtim.core.ParsedMovements
 import it.cartaz.dashboardtim.core.RenewalEvent
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.TimDefaults
 import it.cartaz.dashboardtim.core.TimStreamParser
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -22,6 +23,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.security.SecureRandom
 import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -51,10 +54,18 @@ class TimApiClient(
             .build()
     }
 
+    // Allows multi-MB /DATI streams to finish on slow 3G/LTE links while readTimeout(30s) still
+    // catches stalled/dropped connections and callTimeout(180s) bounds slow-drip servers.
+    private val streamingHttp: OkHttpClient = if (timeoutSeconds == TimDefaults.REQUEST_TIMEOUT_SECONDS) {
+        STREAMING_HTTP_CLIENT
+    } else {
+        http
+    }
+
     private fun buildHeaders(): Headers {
         val now = LocalDateTime.now()
-        val dateStr = formatDateAscii(now)
-        val timeStr = formatTimeMsAscii(now)
+        val dateStr = DateRanges.formatDateIso(now.toLocalDate())
+        val timeStr = now.format(TIME_MS_FMT)
 
         return try {
             Headers.Builder()
@@ -80,6 +91,7 @@ class TimApiClient(
     private suspend fun <T> getStreamed(
         path: String,
         params: List<Pair<String, String>>? = null,
+        client: OkHttpClient = http,
         parser: (InputStream) -> T,
     ): T {
         val urlBuilder = "$baseUrl$path".toHttpUrl().newBuilder()
@@ -91,15 +103,12 @@ class TimApiClient(
             .get()
             .build()
 
-        val call = http.newCall(request)
+        val call = client.newCall(request)
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
-                        if (cont.isActive) cont.resumeWithException(DashboardError.Cancelled())
-                        return
-                    }
+                    if (cont.isCancelled) return // a callTimeout also marks the call canceled: that is a network error
                     if (cont.isActive) {
                         val reason = e.message ?: e.javaClass.simpleName
                         cont.resumeWithException(
@@ -144,9 +153,8 @@ class TimApiClient(
                         } catch (e: DashboardError) {
                             if (cont.isActive) cont.resumeWithException(e)
                         } catch (e: IOException) {
-                            if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
-                                if (cont.isActive) cont.resumeWithException(DashboardError.Cancelled())
-                            } else if (cont.isActive) {
+                            if (cont.isCancelled) return // a callTimeout also marks the call canceled: that is a network error
+                            if (cont.isActive) {
                                 cont.resumeWithException(
                                     DashboardError.Api("Errore lettura risposta TIM: ${e.message}"),
                                 )
@@ -165,36 +173,17 @@ class TimApiClient(
     }
 
     suspend fun getSimLines(): List<SimLine> =
-        getStreamed("/api/v6/consistenze", null, TimStreamParser::parseSimLines)
+        getStreamed("/api/v6/consistenze", null, parser = TimStreamParser::parseSimLines)
 
     suspend fun getAggregateDatiInfo(msisdn: String, prof: String): AggrDatiInfo? {
-        val params = listOf(
-            "prof" to prof,
-            "order" to "1",
-            "boundaryCR" to "null",
-            "pageWidth" to "5",
-            "commonAggrInfo" to "Y",
-            "chargedTraffic" to "Y",
-            "unchargedTraffic" to "Y",
-            "next" to "null",
-            "id" to "null",
-            "cdrKey" to "null",
-            "pageNumber" to "null",
-            "totalEvents" to "null",
-        )
-        return getStreamed("/api/balanceMovements/$msisdn/AGGR", params, TimStreamParser::parseAggrDatiInfo)
+        val params = balanceMovementParams(prof = prof, pageWidth = "5")
+        return getStreamed("/api/balanceMovements/$msisdn/AGGR", params, parser = TimStreamParser::parseAggrDatiInfo)
     }
 
     /**
      * Streams every DATI movement of a profile directly into compact [DataMovement] objects
      * without retaining raw JSON DOM pages in memory.
      */
-    suspend fun getDataMovements(msisdn: String, prof: String): ParsedMovements {
-        val aggrInfo = getAggregateDatiInfo(msisdn, prof)
-            ?: return ParsedMovements()
-        return getDataMovementsWithAggr(msisdn, prof, aggrInfo)
-    }
-
     suspend fun getDataMovementsWithAggr(
         msisdn: String,
         prof: String,
@@ -215,21 +204,17 @@ class TimApiClient(
         var prevFpB = 0L
 
         for (currentPage in 1..MAX_PAGES) {
-            val params = listOf(
-                "prof" to prof,
-                "order" to "1",
-                "boundaryCR" to boundaryStr,
-                "pageWidth" to totalEventsStr,
-                "commonAggrInfo" to "Y",
-                "chargedTraffic" to "Y",
-                "unchargedTraffic" to "Y",
-                "next" to nextFlag,
-                "id" to lastId,
-                "cdrKey" to lastCdrKey,
-                "pageNumber" to pageNumber,
-                "totalEvents" to totalEventsStr,
+            val params = balanceMovementParams(
+                prof = prof,
+                pageWidth = totalEventsStr,
+                totalEvents = totalEventsStr,
+                boundaryCr = boundaryStr,
+                next = nextFlag,
+                id = lastId,
+                cdrKey = lastCdrKey,
+                pageNumber = pageNumber,
             )
-            val page = getStreamed("/api/balanceMovements/$msisdn/DATI", params) { stream ->
+            val page = getStreamed("/api/balanceMovements/$msisdn/DATI", params, client = streamingHttp) { stream ->
                 TimStreamParser.parseDatiPageInto(stream, msisdn, prof, accumulator)
             }
 
@@ -268,39 +253,63 @@ class TimApiClient(
     }
 
     suspend fun getRenewals(msisdn: String, prof: String): List<RenewalEvent> {
-        val params = listOf(
-            "prof" to prof,
-            "order" to "1",
-            "boundaryCR" to "null",
-            "pageWidth" to "20",
-            "commonAggrInfo" to "Y",
-            "chargedTraffic" to "Y",
-            "unchargedTraffic" to "Y",
-            "next" to "null",
-            "id" to "null",
-            "cdrKey" to "null",
-            "pageNumber" to "null",
-            "totalEvents" to "20",
-        )
+        val params = balanceMovementParams(prof = prof, pageWidth = "20", totalEvents = "20")
         return getStreamed("/api/balanceMovements/$msisdn/ATTRINN", params) { stream ->
             TimStreamParser.parseRenewals(msisdn, stream)
         }
     }
 
+    private fun balanceMovementParams(
+        prof: String,
+        pageWidth: String,
+        totalEvents: String = "null",
+        boundaryCr: String = "null",
+        next: String = "null",
+        id: String = "null",
+        cdrKey: String = "null",
+        pageNumber: String = "null",
+    ): List<Pair<String, String>> = listOf(
+        "prof" to prof,
+        "order" to "1",
+        "boundaryCR" to boundaryCr,
+        "pageWidth" to pageWidth,
+        "commonAggrInfo" to "Y",
+        "chargedTraffic" to "Y",
+        "unchargedTraffic" to "Y",
+        "next" to next,
+        "id" to id,
+        "cdrKey" to cdrKey,
+        "pageNumber" to pageNumber,
+        "totalEvents" to totalEvents,
+    )
+
     companion object {
-        private const val MAX_PAGES = 50
+        private const val MAX_PAGES = 250
         private val RANDOM = SecureRandom()
         private val HEX_LOWER = "0123456789abcdef".toCharArray()
         private val HEX_UPPER = "0123456789ABCDEF".toCharArray()
+        private val TIME_MS_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS", Locale.ROOT)
 
-        // Shared OkHttpClient: compact bounded connection pool + shared dispatcher + HTTP/2 & TLS reuse.
+        // Shared OkHttpClient: raised per-host concurrency (8) & pool (8) so 6 concurrent sync
+        // requests never queue behind OkHttp's default 5-per-host cap; keeps 30s callTimeout for
+        // short calls & TimOAuth token POSTs.
         internal val SHARED_HTTP_CLIENT: OkHttpClient by lazy {
+            val dispatcher = Dispatcher().apply {
+                maxRequestsPerHost = 8
+            }
             OkHttpClient.Builder()
-                .connectionPool(ConnectionPool(5, 90, TimeUnit.SECONDS))
+                .dispatcher(dispatcher)
+                .connectionPool(ConnectionPool(8, 90, TimeUnit.SECONDS))
                 .connectTimeout(TimDefaults.CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .readTimeout(TimDefaults.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .writeTimeout(TimDefaults.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .callTimeout(TimDefaults.REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val STREAMING_HTTP_CLIENT: OkHttpClient by lazy {
+            SHARED_HTTP_CLIENT.newBuilder()
+                .callTimeout(TimDefaults.STREAMING_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -326,45 +335,6 @@ class TimApiClient(
 
         private fun hex24Upper(): String = hex24(HEX_UPPER)
 
-        private fun formatDateAscii(now: LocalDateTime): String {
-            val y = now.year
-            val m = now.monthValue
-            val d = now.dayOfMonth
-            val c = CharArray(10)
-            c[0] = ('0'.code + (y / 1000) % 10).toChar()
-            c[1] = ('0'.code + (y / 100) % 10).toChar()
-            c[2] = ('0'.code + (y / 10) % 10).toChar()
-            c[3] = ('0'.code + y % 10).toChar()
-            c[4] = '-'
-            c[5] = ('0'.code + m / 10).toChar()
-            c[6] = ('0'.code + m % 10).toChar()
-            c[7] = '-'
-            c[8] = ('0'.code + d / 10).toChar()
-            c[9] = ('0'.code + d % 10).toChar()
-            return String(c)
-        }
-
-        private fun formatTimeMsAscii(now: LocalDateTime): String {
-            val h = now.hour
-            val m = now.minute
-            val s = now.second
-            val ms = now.nano / 1_000_000
-            val c = CharArray(12)
-            c[0] = ('0'.code + h / 10).toChar()
-            c[1] = ('0'.code + h % 10).toChar()
-            c[2] = ':'
-            c[3] = ('0'.code + m / 10).toChar()
-            c[4] = ('0'.code + m % 10).toChar()
-            c[5] = ':'
-            c[6] = ('0'.code + s / 10).toChar()
-            c[7] = ('0'.code + s % 10).toChar()
-            c[8] = '.'
-            c[9] = ('0'.code + (ms / 100) % 10).toChar()
-            c[10] = ('0'.code + (ms / 10) % 10).toChar()
-            c[11] = ('0'.code + ms % 10).toChar()
-            return String(c)
-        }
-
         /** Quick reachability probe matching desktop commit `a5e8e41`. */
         suspend fun checkMyTimReachable(
             url: String = TimDefaults.MYTIM_TRAFFIC_URL,
@@ -376,10 +346,7 @@ class TimApiClient(
                 cont.invokeOnCancellation { call.cancel() }
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
-                        if (cont.isCancelled) { // a callTimeout also marks the call canceled: that is a network error
-                            if (cont.isActive) cont.resumeWithException(CancellationException())
-                            return
-                        }
+                        if (cont.isCancelled) return // a callTimeout also marks the call canceled: that is a network error
                         if (cont.isActive) {
                             cont.resumeWithException(
                                 DashboardError.Api(

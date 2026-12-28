@@ -1,0 +1,1 @@
+Aggiungi su `PeriodSummary` il metodo `fun isAboveNinetyPercent(): Boolean` che restituisce `true` quando `remainingPercent() <= 10.0`. Quando attivo, mostra l'indicatore compatto `"Soglia 90%"` nella vista consumi. Aggiungi unit test in `SummaryBuilderTest.kt` per il calcolo della soglia e verifica che compili e passi tutti i test.

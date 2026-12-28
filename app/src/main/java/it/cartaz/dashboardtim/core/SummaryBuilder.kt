@@ -1,8 +1,15 @@
 package it.cartaz.dashboardtim.core
 
 import java.time.LocalDate
+import kotlin.math.ceil
+import kotlin.math.max
 
 object SummaryBuilder {
+
+    fun computeCoveredTo(lastSyncAt: String, maxEventDate: LocalDate?): LocalDate? {
+        val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
+        return listOfNotNull(lastSyncDate, maxEventDate).maxOrNull()
+    }
 
     /**
      * Builds a complete [PeriodSummary] for [startDate]..[endDate] inclusive from
@@ -101,11 +108,7 @@ object SummaryBuilder {
             if (!hideZeroDays || d.totalBytes > 0L) filtered.add(d)
         }
 
-        var maxGb = 0.0
-        for (d in days) {
-            val g = d.totalGb()
-            if (g > maxGb) maxGb = g
-        }
+        val maxGb = summary.peakDay?.totalGb() ?: 0.0
         val scaleMax = maxOf(maxGb, dailyBudgetGb, 1.0)
 
         when (sortMode) {
@@ -119,14 +122,14 @@ object SummaryBuilder {
 
         val out = ArrayList<DailyRowItem>(filtered.size)
         for (item in filtered) {
-            val blocksLabel = when {
-                item.blockCount == 0L -> when {
+            val blocksLabel = if (item.blockCount == 0L) {
+                when {
                     item.day.isAfter(today) -> "In arrivo"
                     item.day.isAfter(summary.dataThrough) -> "Non sincronizzato"
                     else -> "Nessun traffico"
                 }
-                item.blockCount == 1L -> "1 blocco"
-                else -> "${item.blockCount} blocchi"
+            } else {
+                VolumeParser.formatBlocksLabel(item.blockCount)
             }
 
             val gb = item.totalGb()
@@ -137,7 +140,6 @@ object SummaryBuilder {
                     isoDate = DateRanges.formatDateIso(item.day),
                     dateLabel = DateRanges.formatDateRowIt(item.day),
                     formattedVolume = VolumeParser.formatBytesHuman(item.totalBytes),
-                    blockCount = item.blockCount,
                     blocksLabel = blocksLabel,
                     ratio = ratio,
                     isToday = item.day == today,
@@ -151,7 +153,6 @@ object SummaryBuilder {
 
     /** Builds chart points in chronological order. */
     fun buildChartPoints(summary: PeriodSummary, today: LocalDate): List<ChartPoint> {
-        val peakDate = summary.peakDay?.day
         val out = ArrayList<ChartPoint>(summary.days.size)
         for (item in summary.days) {
             val gb = Math.rint(item.totalGb() * 1000.0) / 1000.0
@@ -163,34 +164,55 @@ object SummaryBuilder {
                     gb = gb,
                     blocks = item.blockCount,
                     isToday = item.day == today,
-                    isPeak = item.day == peakDate,
                 ),
             )
         }
         return out
     }
 
+    fun computeChartMaxY(points: List<ChartPoint>, dailyBudgetGb: Double, ticks: Int = 4): Double {
+        val highest = max(dailyBudgetGb * 1.15, points.maxOfOrNull { it.gb } ?: 0.0)
+        var step = max(ceil(highest / ticks.toDouble()), 1.0)
+        if (step > 10.0) {
+            step = ceil(step / 5.0) * 5.0
+        }
+        return step * ticks.toDouble()
+    }
+
+    private val CSV_SPECIAL_CHARS = charArrayOf(',', '"', '\r', '\n')
+
     /** Renders the daily summary CSV (CRLF line endings matching desktop) with zero regex. */
     fun renderPeriodCsv(daily: List<DailyUsage>): String {
         val sb = StringBuilder(daily.size * 56 + 68)
         sb.append("data,consumo_gb,consumo_mb,byte,blocchi_tim,prima_ora,ultima_ora\r\n")
         for (item in daily) {
-            sb.append(DateRanges.formatDateIso(item.day)).append(',')
+            DateRanges.appendDateIso(sb, item.day)
+            sb.append(',')
             VolumeParser.appendFixedDecimal(sb, item.totalGb(), 4, '.')
             sb.append(',')
             VolumeParser.appendFixedDecimal(sb, item.totalMb(), 2, '.')
             sb.append(',')
             sb.append(item.totalBytes).append(',')
             sb.append(item.blockCount).append(',')
-            sb.append(escapeCsv(item.firstEventTime)).append(',')
-            sb.append(escapeCsv(item.lastEventTime)).append("\r\n")
+            appendCsvField(sb, item.firstEventTime)
+            sb.append(',')
+            appendCsvField(sb, item.lastEventTime)
+            sb.append("\r\n")
         }
         return sb.toString()
     }
 
-    private fun escapeCsv(field: String): String {
-        if (field.indexOfAny(charArrayOf(',', '"', '\r', '\n')) < 0) return field
-        return "\"${field.replace("\"", "\"\"")}\""
+    private fun appendCsvField(sb: StringBuilder, field: String) {
+        if (field.indexOfAny(CSV_SPECIAL_CHARS) < 0) {
+            sb.append(field)
+            return
+        }
+        sb.append('"')
+        for (i in 0 until field.length) {
+            val ch = field[i]
+            if (ch == '"') sb.append("\"\"") else sb.append(ch)
+        }
+        sb.append('"')
     }
 
     private fun minDate(a: LocalDate, b: LocalDate): LocalDate = if (a.isBefore(b)) a else b

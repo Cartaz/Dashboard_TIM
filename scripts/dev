@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_LOG=""
+cleanup() {
+    if [[ -n "${TMP_LOG}" && -f "${TMP_LOG}" ]]; then
+        rm -f "${TMP_LOG}"
+    fi
+}
+trap cleanup EXIT
+
+jdk_major() {
+    local dir="$1"
+    [[ -x "$dir/bin/java" && -x "$dir/bin/javac" ]] || return 1
+    local rel="$dir/release"
+    [[ -r "$rel" ]] || return 1
+    local line ver major
+    line="$(grep -m1 '^JAVA_VERSION=' "$rel" 2>/dev/null || true)"
+    ver="${line#JAVA_VERSION=}"
+    ver="${ver//\"/}"
+    ver="${ver%$'\r'}"
+    major="${ver%%.*}"
+    [[ "$major" =~ ^[0-9]+$ ]] || return 1
+    if (( major >= 17 && major <= 21 )); then
+        printf '%s\n' "$major"
+        return 0
+    fi
+    return 1
+}
+
+resolve_java_home() {
+    if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" ]]; then
+        return 0
+    fi
+    if command -v java >/dev/null 2>&1 && command -v javac >/dev/null 2>&1; then
+        return 0
+    fi
+    local candidates=()
+    local p
+    shopt -s nullglob
+    for p in \
+        "$HOME/.local/share/jdk-21"* \
+        "$HOME/.local/share/jdk-"* \
+        "$HOME/.jdks/"* \
+        "/usr/lib/jvm/"* \
+        "/opt/android-studio/jbr" \
+        "/Library/Java/JavaVirtualMachines/"*/Contents/Home; do
+        [[ -d "$p" ]] && candidates+=("$p")
+    done
+    shopt -u nullglob
+
+    local best_dir="" best_major=0 m
+    for p in "${candidates[@]}"; do
+        if m="$(jdk_major "$p")"; then
+            if (( m > best_major )); then
+                best_major="$m"
+                best_dir="$p"
+                (( best_major == 21 )) && break
+            fi
+        fi
+    done
+
+    if [[ -n "$best_dir" ]]; then
+        export JAVA_HOME="$best_dir"
+        return 0
+    fi
+    echo "ERROR: No JDK 17-21 found. Set JAVA_HOME and retry." >&2
+    return 1
+}
+
+read_sdk_dir_from_props() {
+    local props="$1"
+    [[ -r "$props" ]] || return 1
+    local line val
+    line="$(grep -m1 '^sdk\.dir=' "$props" 2>/dev/null || true)"
+    [[ -n "$line" ]] || return 1
+    val="${line#sdk.dir=}"
+    val="${val%$'\r'}"
+    val="${val//\\:/:}"
+    val="${val//\\=/=}"
+    val="${val//\\\\/\\}"
+    [[ -d "$val" ]] || return 1
+    printf '%s\n' "$val"
+}
+
+resolve_android_home() {
+    local force_export="${1:-0}"
+    if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}" ]]; then
+        return 0
+    fi
+    if [[ -n "${ANDROID_SDK_ROOT:-}" && -d "${ANDROID_SDK_ROOT}" ]]; then
+        export ANDROID_HOME="${ANDROID_SDK_ROOT}"
+        return 0
+    fi
+    local sdk=""
+    if [[ -r "$ROOT/local.properties" ]]; then
+        sdk="$(read_sdk_dir_from_props "$ROOT/local.properties" || true)"
+        if [[ -n "$sdk" ]]; then
+            # Avoid mutating ANDROID_HOME for Gradle when local.properties already provides sdk.dir,
+            # so ./scripts/dev and raw ./gradlew share the exact same Configuration Cache entry.
+            if [[ "$force_export" == "1" ]]; then
+                export ANDROID_HOME="$sdk"
+            fi
+            return 0
+        fi
+    fi
+    # Worktree fallback: inspect main checkout's local.properties via git common dir
+    local common_dir
+    common_dir="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$common_dir" ]]; then
+        if [[ "$common_dir" != /* ]]; then
+            common_dir="$ROOT/$common_dir"
+        fi
+        local main_root
+        main_root="$(cd "$common_dir/.." 2>/dev/null && pwd || true)"
+        if [[ -n "$main_root" && -r "$main_root/local.properties" ]]; then
+            sdk="$(read_sdk_dir_from_props "$main_root/local.properties" || true)"
+            if [[ -n "$sdk" ]]; then
+                export ANDROID_HOME="$sdk"
+                return 0
+            fi
+        fi
+    fi
+    for sdk in "$HOME/Android/Sdk" "$HOME/Library/Android/sdk"; do
+        if [[ -d "$sdk" ]]; then
+            export ANDROID_HOME="$sdk"
+            return 0
+        fi
+    done
+    return 0
+}
+
+now_ns() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.time_ns())'
+    else
+        printf '%s000000000\n' "$(date +%s)"
+    fi
+}
+
+elapsed_fmt() {
+    local start_ns="$1" end_ns="$2"
+    local ms=$(( (end_ns - start_ns) / 1000000 ))
+    printf '%d.%02ds' $(( ms / 1000 )) $(( (ms % 1000) / 10 ))
+}
+
+summarize_tests() {
+    local start_ns="$1" log_file="$2"
+    local xml_dir="$ROOT/app/build/test-results/testDebugUnitTest"
+    local cache_state=""
+    if grep -q '^> Task :app:testDebugUnitTest UP-TO-DATE' "$log_file" 2>/dev/null; then
+        cache_state="up-to-date"
+    elif grep -q '^> Task :app:testDebugUnitTest FROM-CACHE' "$log_file" 2>/dev/null; then
+        cache_state="from-cache"
+    fi
+
+    if command -v python3 >/dev/null 2>&1 && [[ -d "$xml_dir" ]]; then
+        python3 - "$xml_dir" "$start_ns" "$cache_state" <<'PY'
+import glob, os, sys, xml.etree.ElementTree as ET
+
+xml_dir, start_ns_s, cache_state = sys.argv[1], sys.argv[2], sys.argv[3]
+start_ns = int(start_ns_s)
+files = sorted(glob.glob(os.path.join(xml_dir, "TEST-*.xml")))
+if not cache_state:
+    fresh = [f for f in files if os.stat(f).st_mtime_ns >= start_ns]
+    if fresh:
+        files = fresh
+
+tests = failures = errors = skipped = 0
+for f in files:
+    try:
+        r = ET.parse(f).getroot()
+        tests += int(r.attrib.get("tests", 0))
+        failures += int(r.attrib.get("failures", 0))
+        errors += int(r.attrib.get("errors", 0))
+        skipped += int(r.attrib.get("skipped", 0))
+    except Exception:
+        pass
+
+suffix = f", {cache_state}" if cache_state else ""
+print(f"tests: {tests} run, {failures + errors} failed, {skipped} skipped ({len(files)} suites{suffix})")
+PY
+    else
+        echo "tests: ok${cache_state:+ ($cache_state)}"
+    fi
+}
+
+summarize_lint() {
+    local xml_file="$ROOT/app/build/reports/lint-results-debug.xml"
+    if command -v python3 >/dev/null 2>&1 && [[ -r "$xml_file" ]]; then
+        python3 - "$xml_file" <<'PY'
+import sys, xml.etree.ElementTree as ET
+from collections import Counter
+
+xml_file = sys.argv[1]
+root = ET.parse(xml_file).getroot()
+errors = []
+warnings = Counter()
+for issue in root.findall("issue"):
+    sev = issue.attrib.get("severity", "")
+    iid = issue.attrib.get("id", "unknown")
+    if sev in ("Fatal", "Error"):
+        loc = issue.find("location")
+        loc_s = f"{loc.attrib.get('file','')}:{loc.attrib.get('line','')}" if loc is not None else ""
+        errors.append(f"  ERROR [{iid}] {loc_s}: {issue.attrib.get('message','')}")
+    elif sev == "Warning":
+        warnings[iid] += 1
+
+top_w = ", ".join(f"{k}:{v}" for k, v in warnings.most_common(5))
+print(f"lint: {len(errors)} errors, {sum(warnings.values())} warnings" + (f" ({top_w})" if top_w else ""))
+for e in errors[:10]:
+    print(e)
+PY
+    else
+        echo "lint: ok (see app/build/reports/lint-results-debug.xml)"
+    fi
+}
+
+run_buffered() {
+    TMP_LOG="$(mktemp)"
+    local rc=0
+    (cd "$ROOT" && ./gradlew --console=plain "$@") >"$TMP_LOG" 2>&1 || rc=$?
+    return "$rc"
+}
+
+print_failure_log() {
+    grep -vE '^> Task [^ ]+ (UP-TO-DATE|NO-SOURCE|SKIPPED)$' "$TMP_LOG" || cat "$TMP_LOG"
+}
+
+run_invariants_check() {
+    local checker="$ROOT/scripts/check_invariants.py"
+    if command -v python3 >/dev/null 2>&1 && [[ -r "$checker" ]]; then
+        python3 "$checker"
+    fi
+}
+
+usage() {
+    cat <<'EOF'
+Usage: ./scripts/dev <command> [args...]
+
+Commands:
+  typecheck        Fast Kotlin compile check (main + unit tests) + invariant checks
+  test [filter...] Run debug unit tests (optional class/method filter, e.g. SummaryBuilderTest)
+  debug            Assemble debug APK (streaming output)
+  lint             Run lintDebug with concise error/warning summary
+  verify           Full verification gate (assembleDebug lintDebug testDebugUnitTest + invariants)
+  check            Run fast static codebase invariant checks on working-tree diff
+  release          Assemble release APK with R8 (streaming output)
+  env              Print resolved JAVA_HOME, ANDROID_HOME, ADB paths
+  gradle <args...> Run ./gradlew with resolved JAVA_HOME and ANDROID_HOME
+EOF
+}
+
+cmd="${1:-help}"
+if (( $# > 0 )); then
+    shift
+fi
+
+case "$cmd" in
+    help|-h|--help)
+        usage
+        exit 0
+        ;;
+    check)
+        run_invariants_check
+        exit $?
+        ;;
+esac
+
+resolve_java_home
+if [[ "$cmd" == "env" ]]; then
+    resolve_android_home 1
+else
+    resolve_android_home 0
+fi
+
+case "$cmd" in
+    env)
+        echo "JAVA_HOME=${JAVA_HOME:-$(dirname "$(dirname "$(command -v java)")")}"
+        echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+        if [[ -n "${ANDROID_HOME:-}" && -x "${ANDROID_HOME}/platform-tools/adb" ]]; then
+            echo "ADB=${ANDROID_HOME}/platform-tools/adb"
+        elif command -v adb >/dev/null 2>&1; then
+            echo "ADB=$(command -v adb)"
+        else
+            echo "ADB=unset"
+        fi
+        ;;
+    typecheck)
+        t0="$(now_ns)"
+        if run_buffered compileDebugKotlin compileDebugUnitTestKotlin "$@"; then
+            run_invariants_check || { echo "FAIL typecheck (invariant check failed)" >&2; exit 1; }
+            t1="$(now_ns)"
+            echo "PASS typecheck in $(elapsed_fmt "$t0" "$t1")"
+        else
+            rc=$?
+            print_failure_log
+            exit "$rc"
+        fi
+        ;;
+    test)
+        args=(testDebugUnitTest)
+        for a in "$@"; do
+            if [[ "$a" == -* ]]; then
+                args+=("$a")
+            elif [[ "$a" == *"*"* ]]; then
+                args+=(--tests "$a")
+            else
+                args+=(--tests "*${a}*")
+            fi
+        done
+        t0="$(now_ns)"
+        if run_buffered "${args[@]}"; then
+            run_invariants_check || { echo "FAIL test (invariant check failed)" >&2; exit 1; }
+            t1="$(now_ns)"
+            echo "PASS $(summarize_tests "$t0" "$TMP_LOG") in $(elapsed_fmt "$t0" "$t1")"
+        else
+            rc=$?
+            print_failure_log
+            exit "$rc"
+        fi
+        ;;
+    lint)
+        t0="$(now_ns)"
+        if run_buffered lintDebug "$@"; then
+            t1="$(now_ns)"
+            echo "PASS $(summarize_lint) in $(elapsed_fmt "$t0" "$t1")"
+        else
+            rc=$?
+            cat "$TMP_LOG"
+            summarize_lint || true
+            exit "$rc"
+        fi
+        ;;
+    verify)
+        t0="$(now_ns)"
+        if run_buffered assembleDebug lintDebug testDebugUnitTest "$@"; then
+            run_invariants_check || { echo "FAIL verify (invariant check failed)" >&2; exit 1; }
+            t1="$(now_ns)"
+            apk="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
+            apk_info=""
+            if [[ -f "$apk" ]]; then
+                apk_info=" | apk: $(du -h "$apk" | cut -f1)"
+            fi
+            echo "PASS verify in $(elapsed_fmt "$t0" "$t1")${apk_info}"
+            echo "  $(summarize_tests "$t0" "$TMP_LOG")"
+            summarize_lint | sed 's/^/  /'
+        else
+            rc=$?
+            print_failure_log
+            exit "$rc"
+        fi
+        ;;
+    debug)
+        cd "$ROOT" && exec ./gradlew --console=plain assembleDebug "$@"
+        ;;
+    release)
+        cd "$ROOT" && exec ./gradlew --console=plain assembleRelease "$@"
+        ;;
+    gradle)
+        cd "$ROOT" && exec ./gradlew "$@"
+        ;;
+    *)
+        echo "Unknown command: $cmd" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

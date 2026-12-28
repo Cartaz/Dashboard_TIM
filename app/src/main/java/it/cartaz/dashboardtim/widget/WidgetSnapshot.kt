@@ -10,7 +10,6 @@ import java.time.LocalDate
 
 data class WidgetSnapshot(
     val hasData: Boolean,
-    val msisdn: String,
     val cycleLabel: String,
     val remainingGb: Double,
     val overLimitGb: Double,
@@ -22,7 +21,6 @@ data class WidgetSnapshot(
     val projectedTotalGb: Double,
     val projectedOverLimit: Boolean,
     val idealDailyBudgetGb: Double,
-    val remainingDays: Int,
     val elapsedDays: Int,
     val phase: PeriodPhase,
     val lastSyncAt: String,
@@ -33,10 +31,9 @@ data class WidgetSnapshot(
     val recentPoints: List<ChartPoint>,
 ) {
     companion object {
-        fun load(context: Context): WidgetSnapshot {
+        fun load(context: Context, includeChart: Boolean = true): WidgetSnapshot {
             val app = context.applicationContext as DashboardTimApplication
             val settings = app.settingsStore.load()
-            val session = app.sessionStore.loadSession()
             val storage = app.storage
             val status = app.widgetStatusStore
 
@@ -44,69 +41,47 @@ data class WidgetSnapshot(
             val (startDate, endDate) = DateRanges.billingCycleForDate(today, settings.renewalDay, 0)
             val cycleLabel = DateRanges.formatRangeShortIt(startDate, endDate)
 
-            val simLines = runCatching { storage.listSimLines() }.getOrDefault(emptyList())
+            // Lazy fallback avoids KeyStore/session lookup and sim_lines query when activeMsisdn is configured.
             val msisdn = settings.activeMsisdn
-                .ifEmpty { session.msisdn }
-                .ifEmpty { simLines.firstOrNull()?.msisdn.orEmpty() }
+                .ifEmpty { app.sessionStore.loadSession().msisdn }
+                .ifEmpty { runCatching { storage.listSimLines().firstOrNull()?.msisdn.orEmpty() }.getOrDefault("") }
 
-            val totalCount = if (msisdn.isNotEmpty()) {
-                runCatching { storage.countMovements(msisdn) }.getOrDefault(0L)
-            } else {
-                0L
-            }
-            val hasData = totalCount > 0L
-            val lastSyncAt = if (msisdn.isNotEmpty()) {
-                runCatching { storage.lastSync(msisdn) }.getOrDefault("")
-            } else {
-                ""
-            }
-            val bounds = if (msisdn.isNotEmpty()) {
-                runCatching { storage.dataDateBounds(msisdn) }.getOrDefault(null to null)
-            } else {
-                null to null
-            }
-
-            val lastSyncDate = lastSyncAt.take(10).let(DateRanges::parseUserDate)
-            val coveredTo = listOfNotNull(lastSyncDate, bounds.second).maxOrNull()
-
-            val summary = if (msisdn.isNotEmpty()) {
+            val dbSnap = msisdn.takeIf { it.isNotEmpty() }?.let {
                 runCatching {
-                    storage.buildPeriodSummary(
-                        msisdn = msisdn,
+                    storage.readWidgetCycleSnapshot(
+                        msisdn = it,
                         startDate = startDate,
                         endDate = endDate,
                         limitGb = settings.monthlyLimitGb,
                         today = today,
-                        lastSync = coveredTo,
                     )
-                }.getOrElse {
-                    SummaryBuilder.buildPeriodSummaryFromMap(
-                        startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
-                    )
-                }
-            } else {
-                SummaryBuilder.buildPeriodSummaryFromMap(
-                    startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
-                )
+                }.getOrNull()
             }
 
-            val isStale = hasData &&
-                summary.phase == PeriodPhase.CURRENT &&
-                summary.dataThrough.isBefore(today)
+            val hasData = dbSnap?.hasData ?: false
+            val lastSyncAt = dbSnap?.lastSyncAt.orEmpty()
+            val summary = dbSnap?.summary ?: SummaryBuilder.buildPeriodSummaryFromMap(
+                startDate, endDate, settings.monthlyLimitGb, emptyMap(), today, null,
+            )
 
-            // Take up to last 14 days up to today (or end of cycle) for the large widget chart
-            val allPoints = SummaryBuilder.buildChartPoints(summary, today)
-            val todayIso = DateRanges.formatDateIso(today)
-            val upToToday = allPoints.filter { it.isoDate <= todayIso }
-            val recentPoints = when {
-                upToToday.size >= 14 -> upToToday.takeLast(14)
-                allPoints.size >= 14 -> allPoints.take(14)
-                else -> allPoints
+            val isStale = summary.isStale(hasData, today)
+
+            // Skip formatting 30-day ChartPoints when no large widget needs the bar chart or archive is empty.
+            val recentPoints = if (includeChart && hasData) {
+                val allPoints = SummaryBuilder.buildChartPoints(summary, today)
+                val todayIso = DateRanges.formatDateIso(today)
+                val upToToday = allPoints.filter { it.isoDate <= todayIso }
+                when {
+                    upToToday.size >= 14 -> upToToday.takeLast(14)
+                    allPoints.size >= 14 -> allPoints.take(14)
+                    else -> allPoints
+                }
+            } else {
+                emptyList()
             }
 
             return WidgetSnapshot(
                 hasData = hasData,
-                msisdn = msisdn,
                 cycleLabel = cycleLabel,
                 remainingGb = summary.remainingGb(),
                 overLimitGb = summary.overLimitGb(),
@@ -116,9 +91,8 @@ data class WidgetSnapshot(
                 avgDailyGb = summary.avgDailyGb(),
                 dailyAllowanceGb = summary.dailyAllowanceRemainingGb(),
                 projectedTotalGb = summary.projectedTotalGb(),
-                projectedOverLimit = summary.elapsedDays > 0 && summary.projectedTotalGb() > summary.limitGb,
+                projectedOverLimit = summary.isProjectedOverLimit(),
                 idealDailyBudgetGb = summary.idealDailyBudgetGb(),
-                remainingDays = summary.remainingDays,
                 elapsedDays = summary.elapsedDays,
                 phase = summary.phase,
                 lastSyncAt = lastSyncAt,

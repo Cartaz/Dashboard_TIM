@@ -75,22 +75,13 @@ object VolumeParser {
 
     private fun matchUnitMultiplier(s: String, off: Int, len: Int): Long? = when (len) {
         1 -> if (s[off] == 'B' || s[off] == 'b') 1L else null
-        2 -> {
-            val c0 = s[off].uppercaseChar()
-            val c1 = s[off + 1].uppercaseChar()
-            if (c1 != 'B') null else when (c0) {
-                'K' -> TimDefaults.BYTES_PER_KB
-                'M' -> TimDefaults.BYTES_PER_MB
-                'G' -> TimDefaults.BYTES_PER_GB
-                'T' -> TimDefaults.BYTES_PER_TB
-                else -> null
+        2, 3 -> {
+            val validSuffix = if (len == 2) {
+                s[off + 1].uppercaseChar() == 'B'
+            } else {
+                s[off + 1].uppercaseChar() == 'I' && s[off + 2].uppercaseChar() == 'B'
             }
-        }
-        3 -> {
-            val c0 = s[off].uppercaseChar()
-            val c1 = s[off + 1].uppercaseChar()
-            val c2 = s[off + 2].uppercaseChar()
-            if (c1 != 'I' || c2 != 'B') null else when (c0) {
+            if (!validSuffix) null else when (s[off].uppercaseChar()) {
                 'K' -> TimDefaults.BYTES_PER_KB
                 'M' -> TimDefaults.BYTES_PER_MB
                 'G' -> TimDefaults.BYTES_PER_GB
@@ -211,4 +202,6 @@ object VolumeParser {
         }
         return out.toString()
     }
+
+    fun formatBlocksLabel(blocks: Long): String = if (blocks == 1L) "1 blocco" else "$blocks blocchi"
 }

@@ -1,0 +1,1 @@
+Cambia la soglia di avviso (colore ambra `GaugeWarn`) del gauge dei Giga rimanenti dal 15% al 20% (`<= 20%`), poi verifica che il progetto compili e passi i test unitari.

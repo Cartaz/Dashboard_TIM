@@ -8,7 +8,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -16,18 +15,25 @@ import android.os.Bundle
 import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.graphics.toArgb
 import it.cartaz.dashboardtim.DashboardTimApplication
 import it.cartaz.dashboardtim.MainActivity
 import it.cartaz.dashboardtim.R
+import it.cartaz.dashboardtim.core.ChartPoint
 import it.cartaz.dashboardtim.core.PeriodPhase
 import it.cartaz.dashboardtim.core.VolumeParser
+import it.cartaz.dashboardtim.data.SyncService
 import it.cartaz.dashboardtim.sync.SyncScheduler
+import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.ceil
 
 /**
  * Responsive Home Screen Widget showing monthly MyTIM usage (2x2 compact, 4x2 medium, 4x3+ large).
@@ -35,40 +41,77 @@ import java.time.ZoneId
  */
 class MonthlyUsageWidgetProvider : AppWidgetProvider() {
 
+    internal data class GaugeRenderKey(
+        val sizePx: Int,
+        val remainingPercent: Float,
+        val overLimit: Boolean,
+    ) {
+        companion object {
+            fun of(sizePx: Int, remainingPercent: Float, overLimit: Boolean): GaugeRenderKey {
+                val normPct = if (remainingPercent == 0f) 0f else remainingPercent
+                return GaugeRenderKey(sizePx, normPct, overLimit)
+            }
+        }
+    }
+
+    private data class ChartRenderKey(
+        val widthPx: Int,
+        val heightPx: Int,
+        val dailyBudgetGb: Double,
+        val density: Float,
+        val points: List<ChartPoint>,
+    )
+
+    private fun launchAsync(block: () -> Unit) {
+        val pending = goAsync()
+        widgetScope.launch {
+            try {
+                block()
+            } finally {
+                pending.finish()
+            }
+        }
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
         when (intent.action) {
-            ACTION_WIDGET_REFRESH -> {
+            ACTION_WIDGET_REFRESH -> launchAsync {
                 val app = context.applicationContext as DashboardTimApplication
+                val status = app.widgetStatusStore
+                if (status.needsLogin || !app.sessionStore.hasSavedSessionFile()) {
+                    if (!status.needsLogin || status.isSyncing || status.lastError.isNotEmpty()) {
+                        status.markNeedsLogin()
+                    }
+                    refreshAllBlocking(app, force = false)
+                    return@launchAsync
+                }
                 if (isNetworkConnected(app)) {
-                    app.widgetStatusStore.isSyncing = true
+                    if (!status.tryBeginWidgetSync { SyncService.isSyncInProgress() }) return@launchAsync
                     SyncScheduler.enqueueImmediateWidgetSync(app)
                 } else {
-                    app.widgetStatusStore.markSyncError("Nessuna connessione")
+                    if (status.isSyncingInCurrentProcess || SyncService.isSyncInProgress()) return@launchAsync
+                    status.markSyncError("Nessuna connessione")
                 }
-                val pending = goAsync()
-                widgetScope.launch {
-                    try {
-                        refreshAllBlocking(app, force = true)
-                    } finally {
-                        pending.finish()
-                    }
-                }
+                refreshAllBlocking(app, force = false)
             }
 
             ACTION_DAY_CHANGED,
             Intent.ACTION_TIMEZONE_CHANGED,
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_MY_PACKAGE_REPLACED,
-            -> {
-                val pending = goAsync()
-                widgetScope.launch {
-                    try {
-                        refreshAllBlocking(context.applicationContext, force = true)
-                    } finally {
-                        pending.finish()
-                    }
+            -> launchAsync {
+                refreshAllBlocking(context.applicationContext, force = true, forceRescheduleAlarm = true)
+            }
+
+            Intent.ACTION_MY_PACKAGE_REPLACED -> launchAsync {
+                val app = context.applicationContext as DashboardTimApplication
+                val interval = if (app.sessionStore.hasSavedSessionFile() && !app.widgetStatusStore.needsLogin) {
+                    app.settingsStore.load().autoSyncIntervalHours
+                } else {
+                    0
                 }
+                SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
+                refreshAllBlocking(app, force = true, forceRescheduleAlarm = true)
             }
         }
     }
@@ -77,20 +120,8 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray,
-    ) {
-        val pending = goAsync()
-        widgetScope.launch {
-            try {
-                val snapshot = WidgetSnapshot.load(context)
-                for (id in appWidgetIds) {
-                    val options = appWidgetManager.getAppWidgetOptions(id)
-                    val views = buildResponsiveRemoteViews(context, snapshot, options)
-                    appWidgetManager.updateAppWidget(id, views)
-                }
-            } finally {
-                pending.finish()
-            }
-        }
+    ) = launchAsync {
+        updateWidgetsBlocking(context.applicationContext, appWidgetManager, appWidgetIds)
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -99,16 +130,34 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         appWidgetId: Int,
         newOptions: Bundle,
     ) {
-        val pending = goAsync()
-        widgetScope.launch {
-            try {
-                val snapshot = WidgetSnapshot.load(context)
-                val views = buildResponsiveRemoteViews(context, snapshot, newOptions)
-                appWidgetManager.updateAppWidget(appWidgetId, views)
-            } finally {
-                pending.finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Only re-push on API 31+ when a widget grows into the large bucket without a chart yet.
+            if (!optionsNeedLarge(newOptions) || appWidgetId in widgetsWithLarge) return
+            launchAsync {
+                refreshAllBlocking(context.applicationContext, force = true, forceIncludeLarge = true)
             }
+            return
         }
+        launchAsync {
+            updateSingleWidgetOptionsBlocking(
+                context.applicationContext,
+                appWidgetManager,
+                appWidgetId,
+                newOptions,
+            )
+        }
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        widgetsWithLarge.removeAll(appWidgetIds.toSet())
+        if (widgetsWithLarge.isEmpty()) {
+            cachedChartEntry = null
+        }
+    }
+
+    override fun onDisabled(context: Context) = launchAsync {
+        cancelMidnightRefreshIfNoWidgets(context.applicationContext)
     }
 
     companion object {
@@ -118,13 +167,13 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         private const val ACTION_DAY_CHANGED = "it.cartaz.dashboardtim.ACTION_DAY_CHANGED"
         private val widgetScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        private val COLOR_ACCENT = Color.rgb(255, 102, 0)
-        private val COLOR_DANGER = Color.rgb(255, 77, 61)
-        private val COLOR_SUCCESS = Color.rgb(76, 195, 138)
-        private val COLOR_WARN = Color.rgb(255, 136, 38)
-        private val COLOR_TEXT_PRIMARY = Color.rgb(225, 225, 225)
-        private val COLOR_TEXT_SECONDARY = Color.rgb(135, 135, 135)
-        private val COLOR_TEXT_MUTED = Color.rgb(106, 106, 106)
+        private val COLOR_ACCENT = TimPalette.Accent.toArgb()
+        private val COLOR_DANGER = TimPalette.Danger.toArgb()
+        private val COLOR_SUCCESS = TimPalette.Success.toArgb()
+        private val COLOR_WARN = TimPalette.GaugeWarn.toArgb()
+        private val COLOR_TEXT_PRIMARY = TimPalette.TextPrimary.toArgb()
+        private val COLOR_TEXT_SECONDARY = TimPalette.TextSecondary.toArgb()
+        private val COLOR_TEXT_MUTED = TimPalette.TextMuted.toArgb()
 
         private fun isNetworkConnected(context: Context): Boolean {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -134,7 +183,17 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }
 
-        @Volatile private var lastSnapshotHash: Int = 0
+        private var lastSnapshot: WidgetSnapshot? = null
+        private var scheduledMidnightEpochMs: Long = 0L
+        private val widgetsWithLarge = ConcurrentHashMap.newKeySet<Int>()
+        @Volatile private var cachedGaugeEntry: Pair<GaugeRenderKey, Bitmap>? = null
+        @Volatile private var cachedChartEntry: Pair<ChartRenderKey, Bitmap>? = null
+
+        /** Releases cached widget bitmaps under system memory pressure without blocking the Main Thread. */
+        fun clearBitmapCaches() {
+            cachedGaugeEntry = null
+            cachedChartEntry = null
+        }
 
         fun refreshAll(context: Context, force: Boolean = false) {
             val appContext = context.applicationContext
@@ -143,30 +202,255 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        private fun widgetIds(
+            context: Context,
+            manager: AppWidgetManager = AppWidgetManager.getInstance(context),
+        ): IntArray = manager.getAppWidgetIds(
+            ComponentName(context, MonthlyUsageWidgetProvider::class.java),
+        )
+
+        private fun midnightPendingIntent(context: Context, flags: Int): PendingIntent? {
+            val intent = Intent(context, MonthlyUsageWidgetProvider::class.java)
+                .setAction(ACTION_DAY_CHANGED)
+            return PendingIntent.getBroadcast(context, 202, intent, flags)
+        }
+
+        private fun resetAllStateAndCancelAlarmLocked(appContext: Context) {
+            lastSnapshot = null
+            scheduledMidnightEpochMs = 0L
+            widgetsWithLarge.clear()
+            clearBitmapCaches()
+            val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            val pending = midnightPendingIntent(
+                appContext,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (pending != null) {
+                alarms?.cancel(pending)
+                pending.cancel()
+            }
+        }
+
+        /**
+         * Re-arms the midnight alarm if cleared by a Force Stop, without querying SQLite or
+         * rendering bitmaps when the PendingIntent is already present.
+         */
+        fun ensureMidnightAlarmIfMissing(context: Context) {
+            val appContext = context.applicationContext
+            synchronized(REFRESH_LOCK) {
+                val existing = midnightPendingIntent(
+                    appContext,
+                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+                )
+                if (existing != null) return
+                if (widgetIds(appContext).isNotEmpty()) {
+                    scheduleMidnightRefresh(appContext, forceReschedule = true)
+                }
+            }
+        }
+
         private val REFRESH_LOCK = Any()
 
         /** Serialized: each refresh loads the snapshot inside the lock, so the last one shown is the newest. */
-        private fun refreshAllBlocking(appContext: Context, force: Boolean) {
-            synchronized(REFRESH_LOCK) { refreshAllLocked(appContext, force) }
+        private fun refreshAllBlocking(
+            appContext: Context,
+            force: Boolean,
+            forceRescheduleAlarm: Boolean = false,
+            forceIncludeLarge: Boolean = false,
+        ) {
+            synchronized(REFRESH_LOCK) {
+                refreshAllLocked(appContext, force, forceRescheduleAlarm, forceIncludeLarge)
+            }
         }
 
-        private fun refreshAllLocked(appContext: Context, force: Boolean) {
-            val manager = AppWidgetManager.getInstance(appContext)
-            val ids = manager.getAppWidgetIds(
-                ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
-            )
-            if (ids.isEmpty()) return
-            scheduleMidnightRefresh(appContext)
+        private fun updateWidgetsBlocking(
+            appContext: Context,
+            manager: AppWidgetManager,
+            targetIds: IntArray,
+        ) {
+            if (targetIds.isEmpty()) return
+            synchronized(REFRESH_LOCK) {
+                scheduleMidnightRefresh(appContext)
+                val optionsById = targetIds.associateWith { manager.getAppWidgetOptions(it) }
+                val includeLarge = anyWidgetNeedsLarge(optionsById.values)
+                val snapshot = WidgetSnapshot.load(appContext, includeChart = includeLarge)
+                pushViewsToWidgets(appContext, manager, targetIds, snapshot, includeLarge = includeLarge, optionsById = optionsById)
+                val allIds = widgetIds(appContext, manager)
+                if (allIds.isNotEmpty() && allIds.all { it in targetIds }) {
+                    if (!includeLarge) {
+                        cachedChartEntry = null
+                    }
+                    lastSnapshot = snapshot
+                } else if (lastSnapshot != null && lastSnapshot != snapshot) {
+                    lastSnapshot = null
+                }
+            }
+        }
 
-            val snapshot = WidgetSnapshot.load(appContext)
-            val snapHash = snapshot.hashCode()
-            if (!force && snapHash == lastSnapshotHash) return
-            lastSnapshotHash = snapHash
+        private fun updateSingleWidgetOptionsBlocking(
+            appContext: Context,
+            manager: AppWidgetManager,
+            appWidgetId: Int,
+            newOptions: Bundle,
+        ) {
+            synchronized(REFRESH_LOCK) {
+                scheduleMidnightRefresh(appContext)
+                val needsChart = legacyNeedsLarge(newOptions)
+                val snapshot = WidgetSnapshot.load(appContext, includeChart = needsChart)
+                val cappedDensity = appContext.resources.displayMetrics.density.coerceAtMost(2.25f)
+                val gaugeBmp = renderSharedGaugeLocked(snapshot, cappedDensity)
+                val openIntent = openAppIntent(appContext, openLogin = !snapshot.hasData || snapshot.needsLogin)
+                val refreshIntent = refreshBroadcastIntent(appContext)
+                val views = buildLegacyRemoteViews(
+                    context = appContext,
+                    snapshot = snapshot,
+                    options = newOptions,
+                    gaugeBmp = gaugeBmp,
+                    cappedDensity = cappedDensity,
+                    openIntent = openIntent,
+                    refreshIntent = refreshIntent,
+                )
+                manager.updateAppWidget(appWidgetId, views)
+                // Partial update: never overwrite lastSnapshot with a single widget's render.
+                if (lastSnapshot != null && lastSnapshot != snapshot) {
+                    lastSnapshot = null
+                }
+            }
+        }
+
+        private fun cancelMidnightRefreshIfNoWidgets(appContext: Context) {
+            synchronized(REFRESH_LOCK) {
+                if (widgetIds(appContext).isNotEmpty()) return
+                resetAllStateAndCancelAlarmLocked(appContext)
+            }
+        }
+
+        private fun refreshAllLocked(
+            appContext: Context,
+            force: Boolean,
+            forceRescheduleAlarm: Boolean = false,
+            forceIncludeLarge: Boolean = false,
+        ) {
+            val manager = AppWidgetManager.getInstance(appContext)
+            val ids = widgetIds(appContext, manager)
+            if (ids.isEmpty()) {
+                resetAllStateAndCancelAlarmLocked(appContext)
+                return
+            }
+            widgetsWithLarge.retainAll(ids.toSet())
+            scheduleMidnightRefresh(appContext, forceReschedule = forceRescheduleAlarm)
+
+            val optionsById = ids.associateWith { manager.getAppWidgetOptions(it) }
+            val includeLarge = forceIncludeLarge || anyWidgetNeedsLarge(optionsById.values)
+            if (!includeLarge) {
+                // Release cached ~522 KB chart bitmap immediately if no placed widget fits large size.
+                cachedChartEntry = null
+            }
+
+            val snapshot = WidgetSnapshot.load(appContext, includeChart = includeLarge)
+            if (!force && snapshot == lastSnapshot) return
+            pushViewsToWidgets(appContext, manager, ids, snapshot, includeLarge = includeLarge, optionsById = optionsById)
+            lastSnapshot = snapshot
+        }
+
+        private fun pushViewsToWidgets(
+            appContext: Context,
+            manager: AppWidgetManager,
+            ids: IntArray,
+            snapshot: WidgetSnapshot,
+            includeLarge: Boolean,
+            optionsById: Map<Int, Bundle>,
+        ) {
+            val cappedDensity = appContext.resources.displayMetrics.density.coerceAtMost(2.25f)
+            val gaugeBmp = renderSharedGaugeLocked(snapshot, cappedDensity)
+            val openIntent = openAppIntent(appContext, openLogin = !snapshot.hasData || snapshot.needsLogin)
+            val refreshIntent = refreshBroadcastIntent(appContext)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val views = buildResponsiveRemoteViewsApi31(
+                    context = appContext,
+                    snapshot = snapshot,
+                    gaugeBmp = gaugeBmp,
+                    cappedDensity = cappedDensity,
+                    openIntent = openIntent,
+                    refreshIntent = refreshIntent,
+                    includeLarge = includeLarge,
+                )
+                manager.updateAppWidget(ids, views)
+                if (includeLarge) {
+                    widgetsWithLarge.addAll(ids.asList())
+                } else {
+                    widgetsWithLarge.removeAll(ids.toSet())
+                }
+                return
+            }
+
             for (id in ids) {
-                val options = manager.getAppWidgetOptions(id)
-                val views = buildResponsiveRemoteViews(appContext, snapshot, options)
+                val options = optionsById[id] ?: manager.getAppWidgetOptions(id)
+                val views = buildLegacyRemoteViews(
+                    context = appContext,
+                    snapshot = snapshot,
+                    options = options,
+                    gaugeBmp = gaugeBmp,
+                    cappedDensity = cappedDensity,
+                    openIntent = openIntent,
+                    refreshIntent = refreshIntent,
+                )
                 manager.updateAppWidget(id, views)
             }
+        }
+
+        private fun anyWidgetNeedsLarge(optionsList: Collection<Bundle>): Boolean =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                optionsList.any { optionsNeedLarge(it) }
+            } else {
+                optionsList.any { legacyNeedsLarge(it) }
+            }
+
+        /** Matches [buildLegacyRemoteViews] breakpoint so API < 31 large widgets never miss chart points. */
+        internal fun legacyNeedsLarge(minW: Int, minH: Int): Boolean =
+            minW >= 210 && minH >= 200
+
+        private fun legacyNeedsLarge(options: Bundle): Boolean {
+            val minW = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250)
+            val minH = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110)
+            return legacyNeedsLarge(minW, minH)
+        }
+
+        /**
+         * Matches AOSP `RemoteViews.fitsIn` (`ceil(dim) + 1 >= idealDim`) for the `230x200dp`
+         * large breakpoint so 2x2 / 4x2 placements skip the ~522 KB chart bitmap and Binder bytes.
+         */
+        private fun fitsLargeSize(widthDp: Float, heightDp: Float): Boolean =
+            ceil(widthDp) + 1f >= 230f && ceil(heightDp) + 1f >= 200f
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun optionsNeedLarge(options: Bundle): Boolean {
+            val sizes: List<SizeF>? = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    options.getParcelableArrayList(
+                        AppWidgetManager.OPTION_APPWIDGET_SIZES,
+                        SizeF::class.java,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
+                }
+            }.getOrNull()
+            if (!sizes.isNullOrEmpty()) {
+                return sizes.any { fitsLargeSize(it.width, it.height) }
+            }
+            val maxW = maxOf(
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0),
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 0),
+            )
+            val maxH = maxOf(
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0),
+                options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0),
+            )
+            // Fresh placement or unknown launcher options: include large to avoid missing the chart.
+            if (maxW <= 0 || maxH <= 0) return true
+            return fitsLargeSize(maxW.toFloat(), maxH.toFloat())
         }
 
         /**
@@ -174,52 +458,105 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
          * cycle move on even when auto-sync is off. Inexact and non-waking: no special permission,
          * delivered at the first wake-up after midnight. Re-armed on every refresh.
          */
-        private fun scheduleMidnightRefresh(context: Context) {
-            val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val intent = Intent(context, MonthlyUsageWidgetProvider::class.java).setAction(ACTION_DAY_CHANGED)
-            val pending = PendingIntent.getBroadcast(
-                context,
-                202,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
+        private fun scheduleMidnightRefresh(context: Context, forceReschedule: Boolean = false) {
             val nextMidnight = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault())
                 .toInstant().toEpochMilli() + 60_000L
+            if (!forceReschedule && nextMidnight == scheduledMidnightEpochMs) return
+            val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val pending = midnightPendingIntent(
+                context,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ) ?: return
             alarms.set(AlarmManager.RTC, nextMidnight, pending)
+            scheduledMidnightEpochMs = nextMidnight
         }
 
-        private fun buildResponsiveRemoteViews(
+        private fun renderSharedGaugeLocked(snapshot: WidgetSnapshot, cappedDensity: Float): Bitmap {
+            val sizePx = (106 * cappedDensity).toInt()
+            val remPct = if (snapshot.hasData) snapshot.remainingPercent.toFloat() else 0f
+            val overLimit = snapshot.hasData && snapshot.isOverLimit
+            val key = GaugeRenderKey.of(sizePx, remPct, overLimit)
+            val cached = cachedGaugeEntry
+            if (cached != null && cached.first == key && !cached.second.isRecycled) {
+                return cached.second
+            }
+            return WidgetGraphicsRenderer.renderGaugeBitmap(
+                sizePx = sizePx,
+                remainingPercent = remPct,
+                overLimit = overLimit,
+            ).also { bmp ->
+                cachedGaugeEntry = key to bmp
+            }
+        }
+
+        private fun renderSharedChartLocked(snapshot: WidgetSnapshot, cappedDensity: Float): Bitmap {
+            val widthPx = (300 * cappedDensity).toInt()
+            val heightPx = (88 * cappedDensity).toInt()
+            val key = ChartRenderKey(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                dailyBudgetGb = snapshot.idealDailyBudgetGb,
+                density = cappedDensity,
+                points = snapshot.recentPoints,
+            )
+            val cached = cachedChartEntry
+            if (cached != null && cached.first == key && !cached.second.isRecycled) {
+                return cached.second
+            }
+            return WidgetGraphicsRenderer.renderMiniBarChartBitmap(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                points = snapshot.recentPoints,
+                dailyBudgetGb = snapshot.idealDailyBudgetGb,
+                density = cappedDensity,
+            ).also { bmp ->
+                cachedChartEntry = key to bmp
+            }
+        }
+
+        @RequiresApi(Build.VERSION_CODES.S)
+        private fun buildResponsiveRemoteViewsApi31(
+            context: Context,
+            snapshot: WidgetSnapshot,
+            gaugeBmp: Bitmap,
+            cappedDensity: Float,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
+            includeLarge: Boolean,
+        ): RemoteViews {
+            val compact = buildCompactViews(context, snapshot, gaugeBmp, openIntent, refreshIntent)
+            val medium = buildMediumViews(context, snapshot, gaugeBmp, openIntent, refreshIntent)
+            val mapping = LinkedHashMap<SizeF, RemoteViews>(if (includeLarge) 3 else 2)
+            mapping[SizeF(110f, 100f)] = compact
+            mapping[SizeF(230f, 100f)] = medium
+            if (includeLarge) {
+                mapping[SizeF(230f, 200f)] = buildLargeViews(
+                    context,
+                    snapshot,
+                    gaugeBmp,
+                    cappedDensity,
+                    openIntent,
+                    refreshIntent,
+                )
+            }
+            return RemoteViews(mapping)
+        }
+
+        private fun buildLegacyRemoteViews(
             context: Context,
             snapshot: WidgetSnapshot,
             options: Bundle,
+            gaugeBmp: Bitmap,
+            cappedDensity: Float,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
         ): RemoteViews {
-            // Render ONE shared gauge bitmap (capped at 2.25x DPI) instead of 3 separate bitmaps (-66% RAM/IPC).
-            val cappedDensity = context.resources.displayMetrics.density.coerceAtMost(2.25f)
-            val gaugeBmp = WidgetGraphicsRenderer.renderGaugeBitmap(
-                sizePx = (106 * cappedDensity).toInt(),
-                remainingPercent = if (snapshot.hasData) snapshot.remainingPercent.toFloat() else 0f,
-                overLimit = snapshot.hasData && snapshot.isOverLimit,
-            )
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val compact = buildCompactViews(context, snapshot, gaugeBmp)
-                val medium = buildMediumViews(context, snapshot, gaugeBmp)
-                val large = buildLargeViews(context, snapshot, gaugeBmp, cappedDensity)
-                return RemoteViews(
-                    mapOf(
-                        SizeF(110f, 100f) to compact,
-                        SizeF(230f, 100f) to medium,
-                        SizeF(230f, 200f) to large,
-                    ),
-                )
-            }
-
             val minW = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 250)
             val minH = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110)
             return when {
-                minW < 210 -> buildCompactViews(context, snapshot, gaugeBmp)
-                minH >= 200 -> buildLargeViews(context, snapshot, gaugeBmp, cappedDensity)
-                else -> buildMediumViews(context, snapshot, gaugeBmp)
+                minW < 210 -> buildCompactViews(context, snapshot, gaugeBmp, openIntent, refreshIntent)
+                minH >= 200 -> buildLargeViews(context, snapshot, gaugeBmp, cappedDensity, openIntent, refreshIntent)
+                else -> buildMediumViews(context, snapshot, gaugeBmp, openIntent, refreshIntent)
             }
         }
 
@@ -268,10 +605,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun formatCompactGb(value: Double): String {
-            val decimals = if (value >= 100.0) 1 else 2
-            return VolumeParser.formatGb(value, decimals).removeSuffix(" GB")
-        }
+        private fun adaptiveDecimals(value: Double): Int = if (value >= 100.0) 1 else 2
+
+        private fun formatCompactGb(value: Double): String =
+            StringBuilder(8).also { VolumeParser.appendFixedDecimal(it, value, adaptiveDecimals(value), ',') }.toString()
 
         private fun shortSyncStamp(lastSyncAt: String): String {
             // "28/11/2026 14:35" -> "28/11 14:35"
@@ -285,7 +622,14 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             views: RemoteViews,
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
         ) {
+            views.setOnClickPendingIntent(R.id.widget_root, openIntent)
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_refresh,
+                if (snapshot.needsLogin) openIntent else refreshIntent,
+            )
             views.setImageViewBitmap(R.id.widget_gauge_image, gaugeBmp)
 
             val (eyebrow, value, valueColor) = gaugeHeadline(snapshot)
@@ -314,14 +658,11 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             context: Context,
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
         ): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_monthly_compact)
-            views.setOnClickPendingIntent(
-                R.id.widget_root,
-                openAppIntent(context, openLogin = !snapshot.hasData || snapshot.needsLogin),
-            )
-            views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshBroadcastIntent(context))
-            bindCommonGauge(views, snapshot, gaugeBmp)
+            bindCommonGauge(views, snapshot, gaugeBmp, openIntent, refreshIntent)
 
             val footer = when {
                 snapshot.isSyncing -> "Aggiorno…"
@@ -342,17 +683,13 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         }
 
         private fun bindMediumDetails(
-            context: Context,
             views: RemoteViews,
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
         ) {
-            views.setOnClickPendingIntent(
-                R.id.widget_root,
-                openAppIntent(context, openLogin = !snapshot.hasData || snapshot.needsLogin),
-            )
-            views.setOnClickPendingIntent(R.id.widget_btn_refresh, refreshBroadcastIntent(context))
-            bindCommonGauge(views, snapshot, gaugeBmp)
+            bindCommonGauge(views, snapshot, gaugeBmp, openIntent, refreshIntent)
 
             views.setTextViewText(R.id.widget_cycle_label, snapshot.cycleLabel)
 
@@ -375,7 +712,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             if (snapshot.isOverLimit) {
                 views.setTextViewText(
                     R.id.widget_used_value,
-                    "+${VolumeParser.formatGb(snapshot.overLimitGb, if (snapshot.overLimitGb >= 100.0) 1 else 2)}",
+                    "+${VolumeParser.formatGb(snapshot.overLimitGb, adaptiveDecimals(snapshot.overLimitGb))}",
                 )
                 views.setTextColor(R.id.widget_used_value, COLOR_DANGER)
                 views.setTextViewText(
@@ -385,7 +722,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             } else {
                 views.setTextViewText(
                     R.id.widget_used_value,
-                    VolumeParser.formatGb(snapshot.remainingGb, if (snapshot.remainingGb >= 100.0) 1 else 2),
+                    VolumeParser.formatGb(snapshot.remainingGb, adaptiveDecimals(snapshot.remainingGb)),
                 )
                 views.setTextColor(
                     R.id.widget_used_value,
@@ -445,10 +782,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             context: Context,
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
-        ): RemoteViews {
-            val views = RemoteViews(context.packageName, R.layout.widget_monthly_medium)
-            bindMediumDetails(context, views, snapshot, gaugeBmp)
-            return views
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
+        ): RemoteViews = RemoteViews(context.packageName, R.layout.widget_monthly_medium).also {
+            bindMediumDetails(it, snapshot, gaugeBmp, openIntent, refreshIntent)
         }
 
         private fun buildLargeViews(
@@ -456,21 +793,17 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
             cappedDensity: Float,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
         ): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_monthly_large)
-            bindMediumDetails(context, views, snapshot, gaugeBmp)
+            bindMediumDetails(views, snapshot, gaugeBmp, openIntent, refreshIntent)
 
             val budgetText = "Budget ${VolumeParser.formatGb(snapshot.idealDailyBudgetGb, 1)}/g"
             views.setTextViewText(R.id.widget_chart_budget, budgetText)
 
             if (snapshot.hasData && snapshot.recentPoints.isNotEmpty()) {
-                val chartBmp = WidgetGraphicsRenderer.renderMiniBarChartBitmap(
-                    widthPx = (300 * cappedDensity).toInt(),
-                    heightPx = (88 * cappedDensity).toInt(),
-                    points = snapshot.recentPoints,
-                    dailyBudgetGb = snapshot.idealDailyBudgetGb,
-                    density = cappedDensity,
-                )
+                val chartBmp = renderSharedChartLocked(snapshot, cappedDensity)
                 views.setImageViewBitmap(R.id.widget_chart_image, chartBmp)
                 views.setViewVisibility(R.id.widget_chart_image, View.VISIBLE)
                 views.setViewVisibility(R.id.widget_chart_empty, View.GONE)

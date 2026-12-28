@@ -123,7 +123,7 @@ object DateRanges {
         return runCatching { LocalDate.parse(text.substring(s, e)) }.getOrNull()
     }
 
-    private fun parse4(s: String, off: Int): Int {
+    internal fun parse4(s: String, off: Int): Int {
         val d0 = s[off] - '0'
         val d1 = s[off + 1] - '0'
         val d2 = s[off + 2] - '0'
@@ -132,7 +132,7 @@ object DateRanges {
         return d0 * 1000 + d1 * 100 + d2 * 10 + d3
     }
 
-    private fun parse2(s: String, off: Int): Int {
+    internal fun parse2(s: String, off: Int): Int {
         val d0 = s[off] - '0'
         val d1 = s[off + 1] - '0'
         if ((d0 or d1) < 0 || d0 > 9 || d1 > 9) return -1
@@ -156,6 +156,23 @@ object DateRanges {
         c[8] = ('0'.code + (y / 10) % 10).toChar()
         c[9] = ('0'.code + y % 10).toChar()
         return String(c)
+    }
+
+    /** Appends ISO date YYYY-MM-DD directly into [sb] with zero intermediate CharArray/String. */
+    fun appendDateIso(sb: StringBuilder, value: LocalDate) {
+        val y = value.year
+        val m = value.monthValue
+        val d = value.dayOfMonth
+        sb.append(('0'.code + (y / 1000) % 10).toChar())
+        sb.append(('0'.code + (y / 100) % 10).toChar())
+        sb.append(('0'.code + (y / 10) % 10).toChar())
+        sb.append(('0'.code + y % 10).toChar())
+        sb.append('-')
+        sb.append(('0'.code + m / 10).toChar())
+        sb.append(('0'.code + m % 10).toChar())
+        sb.append('-')
+        sb.append(('0'.code + d / 10).toChar())
+        sb.append(('0'.code + d % 10).toChar())
     }
 
     /** Zero-regex formatter: YYYY-MM-DD. */

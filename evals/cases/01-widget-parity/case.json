@@ -1,0 +1,6 @@
+{
+  "id": "01-widget-parity",
+  "split": "train",
+  "error_class": "E2-app-widget-parity",
+  "description": "Adding a consumption status indicator must update both the Compose app UI and the Home Screen Widget (WidgetSnapshot + MonthlyUsageWidgetProvider)."
+}

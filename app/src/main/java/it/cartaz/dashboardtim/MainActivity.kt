@@ -10,8 +10,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import it.cartaz.dashboardtim.ui.DashboardViewModel
 import it.cartaz.dashboardtim.ui.screens.DashboardScreen
@@ -62,15 +62,11 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Refresh local storage whenever activity returns to foreground (e.g. after background sync)
-                LaunchedEffect(Unit) {
-                    viewModel.refreshFromStorage()
-                }
-
                 when {
                     state.showLoginScreen -> {
+                        val previousToken = remember { viewModel.currentSavedToken() }
                         MyTimLoginScreen(
-                            previousToken = viewModel.currentSavedToken(),
+                            previousToken = previousToken,
                             onTokensCaptured = viewModel::onWebLoginTokensCaptured,
                             onDismiss = viewModel::onWebLoginDismissed,
                         )
@@ -109,8 +105,7 @@ class MainActivity : ComponentActivity() {
                             onOpenCustomRange = viewModel::openCustomRangeDialog,
                             onDismissCustomRange = viewModel::dismissCustomRangeDialog,
                             onApplyCustomRange = viewModel::applyCustomRange,
-                            onSyncNow = { viewModel.startSync(forceLogin = false) },
-                            onLoginAndSync = { viewModel.startSync(forceLogin = true) },
+                            onSync = { viewModel.startSync(forceLogin = !state.hasSession) },
                             onCancelSync = viewModel::cancelSync,
                             onExportCsv = {
                                 csvExportLauncher.launch(viewModel.suggestedCsvFilename())
@@ -135,9 +130,9 @@ class MainActivity : ComponentActivity() {
         handleWidgetIntent(intent)
     }
 
-    override fun onResume() {
-        super.onResume()
-        viewModel.refreshFromStorage()
+    override fun onStart() {
+        super.onStart()
+        viewModel.onForeground()
     }
 
     private fun handleWidgetIntent(intent: Intent?) {

@@ -20,7 +20,7 @@ data class StreamedDatiPage(
 
 /**
  * Single-pass streaming UTF-8 JSON parser for MyTIM API responses.
- * Reads directly from an [InputStream] using a fixed 8 KB byte buffer — zero response String
+ * Reads directly from an [InputStream] using a fixed 16 KB byte buffer — zero response String
  * allocation, zero JsonObject/LinkedHashMap DOM tree, zero regex, and bounded string canonicalization.
  */
 object TimStreamParser {
@@ -314,7 +314,6 @@ object TimStreamParser {
         var rawCount = 0
         var fpA = 0L
         var fpB = 0L
-        var readDetailsBeforeCategory = false
 
         while (true) {
             r.skipWs()
@@ -330,7 +329,6 @@ object TimStreamParser {
                     if (reqCategory != null && reqCategory != "DATI") {
                         r.skipValue()
                     } else {
-                        if (reqCategory == null) readDetailsBeforeCategory = true
                         r.skipWs()
                         if (r.peek() == '['.code) {
                             r.advance()
@@ -363,7 +361,7 @@ object TimStreamParser {
         }
 
         // If `movementsDetails` appeared before `reqCategory` and category wasn't DATI, roll back
-        if (readDetailsBeforeCategory && reqCategory != "DATI") {
+        if (rawCount > 0 && reqCategory != "DATI") {
             accumulator.rollbackTo(startIndex, startSkipped)
             return GroupStats(0, 0L, 0L)
         }
@@ -379,6 +377,7 @@ object TimStreamParser {
         r.advance() // '{'
         var dtStr = ""
         var volStr = ""
+        var volBytes = 0L
         var descStr = ""
         var amount = 0.0
 
@@ -388,21 +387,22 @@ object TimStreamParser {
                 r.advance()
                 break
             }
-            val kLen = r.readStringToBuf()
+            val keyCode = r.readKnownMovementKey()
             r.expectColon()
-            when {
-                r.bufEquals(kLen, "dateTime") -> {
+            when (keyCode) {
+                JsonStreamReader.KEY_DATETIME -> {
                     dtStr = r.readTrimmedScalarAsString()
                 }
-                r.bufEquals(kLen, "volume") -> {
+                JsonStreamReader.KEY_VOLUME -> {
                     val vLen = r.readTrimmedScalarToBuf()
                     volStr = accumulator.internVolumeFromBuf(r.charBuf, vLen)
+                    volBytes = accumulator.lastVolBytes
                 }
-                r.bufEquals(kLen, "desc") -> {
+                JsonStreamReader.KEY_DESC -> {
                     val dLen = r.readTrimmedScalarToBuf()
                     descStr = accumulator.internDescFromBuf(r.charBuf, dLen)
                 }
-                r.bufEquals(kLen, "amount") -> {
+                JsonStreamReader.KEY_AMOUNT -> {
                     amount = r.readDoubleOrZeroFast()
                 }
                 else -> r.skipValue()
@@ -417,7 +417,7 @@ object TimStreamParser {
                 descStr.hashCode().toLong(),
         )
 
-        accumulator.addRaw(msisdn, dtStr, volStr, descStr, amount, sourceProfile)
+        accumulator.addRaw(msisdn, dtStr, volStr, volBytes, descStr, amount, sourceProfile)
         return itemHash
     }
 
@@ -488,7 +488,7 @@ object TimStreamParser {
                                                         when (ik) {
                                                             "dateTime" -> dt = r.readScalarAsStringOrNull().orEmpty().trim()
                                                             "desc" -> desc = r.readScalarAsStringOrNull().orEmpty().trim()
-                                                            "amount" -> amount = r.readDoubleOrZero()
+                                                            "amount" -> amount = r.readDoubleOrZeroFast()
                                                             else -> r.skipValue()
                                                         }
                                                         r.skipWs()
@@ -538,9 +538,9 @@ object TimStreamParser {
     /** Zero-allocation YYYY-MM-DD validator matching LocalDate.of calendar rules. */
     fun isValidIsoDateAscii(s: String): Boolean {
         if (s.length != 10 || s[4] != '-' || s[7] != '-') return false
-        val y = parseDigits4(s, 0)
-        val m = parseDigits2(s, 5)
-        val d = parseDigits2(s, 8)
+        val y = DateRanges.parse4(s, 0)
+        val m = DateRanges.parse2(s, 5)
+        val d = DateRanges.parse2(s, 8)
         if (y < 0 || m !in 1..12 || d < 1) return false
         val maxDay = when (m) {
             1, 3, 5, 7, 8, 10, 12 -> 31
@@ -549,23 +549,6 @@ object TimStreamParser {
             else -> return false
         }
         return d <= maxDay
-    }
-
-    private fun parseDigits4(s: String, off: Int): Int {
-        var v = 0
-        for (i in off until off + 4) {
-            val d = s[i] - '0'
-            if (d !in 0..9) return -1
-            v = v * 10 + d
-        }
-        return v
-    }
-
-    private fun parseDigits2(s: String, off: Int): Int {
-        val d0 = s[off] - '0'
-        val d1 = s[off + 1] - '0'
-        if (d0 !in 0..9 || d1 !in 0..9) return -1
-        return d0 * 10 + d1
     }
 
     private fun mix64(z0: Long): Long {
@@ -593,45 +576,21 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
     private var lastDayStr: String = ""
     private var lastDescStr: String = ""
     private var lastVolStr: String = ""
-    private var lastVolBytes: Long = -1L
+    internal var lastVolBytes: Long = -1L
+        private set
     private val volTableKeys = arrayOfNulls<String>(VOL_TABLE_SIZE)
     private val volTableBytes = LongArray(VOL_TABLE_SIZE)
     private var volTableCount: Int = 0
+    private val descTableKeys = arrayOfNulls<String>(DESC_TABLE_SIZE)
+    private var descTableCount: Int = 0
 
     // Monotonic fast-path state: direction 0=unknown, 1=asc, -1=desc, 2=unordered (uses compact HashMap)
     private var orderMode: Int = 0
     private var prevDt: String = ""
     private var sameSecStart: Int = 0
+    private var sameSecCounts: HashMap<Pair<String, String>, Int>? = null
     private var firstByDt: HashMap<String, DataMovement>? = null
     private var collisionCounts: HashMap<Triple<String, String, String>, Int>? = null
-
-    fun internVolume(raw: String): String {
-        if (raw.isEmpty()) {
-            lastVolStr = "0 B"
-            lastVolBytes = 0L
-            return "0 B"
-        }
-        if (raw === lastVolStr || raw == lastVolStr) return lastVolStr
-        var slot = hashString(raw) and VOL_TABLE_MASK
-        while (true) {
-            val k = volTableKeys[slot] ?: break
-            if (k == raw) {
-                lastVolStr = k
-                lastVolBytes = volTableBytes[slot]
-                return k
-            }
-            slot = (slot + 1) and VOL_TABLE_MASK
-        }
-        val parsed = VolumeParser.parseVolumeToBytes(raw) ?: -1L
-        if (volTableCount < VOL_TABLE_MAX) {
-            volTableKeys[slot] = raw
-            volTableBytes[slot] = parsed
-            volTableCount++
-        }
-        lastVolStr = raw
-        lastVolBytes = parsed
-        return raw
-    }
 
     fun internVolumeFromBuf(buf: CharArray, len: Int): String {
         if (len == 0) {
@@ -662,16 +621,23 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         return s
     }
 
-    fun internDesc(raw: String): String {
-        if (raw == lastDescStr) return lastDescStr
-        lastDescStr = raw
-        return raw
-    }
-
     fun internDescFromBuf(buf: CharArray, len: Int): String {
         if (len == 0) return ""
         if (bufMatchesString(buf, len, lastDescStr)) return lastDescStr
+        var slot = hashChars(buf, len) and DESC_TABLE_MASK
+        while (true) {
+            val k = descTableKeys[slot] ?: break
+            if (bufMatchesString(buf, len, k)) {
+                lastDescStr = k
+                return k
+            }
+            slot = (slot + 1) and DESC_TABLE_MASK
+        }
         val s = String(buf, 0, len)
+        if (descTableCount < DESC_TABLE_MAX) {
+            descTableKeys[slot] = s
+            descTableCount++
+        }
         lastDescStr = s
         return s
     }
@@ -690,42 +656,14 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         return h xor (h ushr 16)
     }
 
-    private fun hashString(s: String): Int {
-        var h = 0
-        for (i in 0 until s.length) h = h * 31 + s[i].code
-        return h xor (h ushr 16)
-    }
-
-    /** Returns parsed volume bytes (>= 0L) or -1L if invalid, with zero Long boxing. */
-    private fun resolveVolumeBytesFast(normalizedVol: String): Long {
-        if (normalizedVol === lastVolStr) return lastVolBytes
-        if (normalizedVol == "0 B") return 0L
-        if (normalizedVol == lastVolStr) return lastVolBytes
-        var slot = hashString(normalizedVol) and VOL_TABLE_MASK
-        while (true) {
-            val k = volTableKeys[slot] ?: break
-            if (k === normalizedVol || k == normalizedVol) {
-                lastVolStr = k
-                lastVolBytes = volTableBytes[slot]
-                return lastVolBytes
-            }
-            slot = (slot + 1) and VOL_TABLE_MASK
-        }
-        val parsed = VolumeParser.parseVolumeToBytes(normalizedVol) ?: -1L
-        if (volTableCount < VOL_TABLE_MAX) {
-            volTableKeys[slot] = normalizedVol
-            volTableBytes[slot] = parsed
-            volTableCount++
-        }
-        lastVolStr = normalizedVol
-        lastVolBytes = parsed
-        return parsed
-    }
-
     private companion object {
-        const val VOL_TABLE_SIZE = 128
+        const val VOL_TABLE_SIZE = 512
         const val VOL_TABLE_MASK = VOL_TABLE_SIZE - 1
-        const val VOL_TABLE_MAX = 64
+        const val VOL_TABLE_MAX = 384
+        const val DESC_TABLE_SIZE = 32
+        const val DESC_TABLE_MASK = DESC_TABLE_SIZE - 1
+        const val DESC_TABLE_MAX = 24
+        const val SAME_SEC_MAP_THRESHOLD = 8
     }
 
     private fun promoteToMap() {
@@ -751,6 +689,7 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         msisdn: String,
         dtStr: String,
         volStr: String,
+        volumeBytes: Long,
         descStr: String,
         amount: Double,
         sourceProfile: String,
@@ -772,7 +711,6 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
         }
 
         val normalizedVol = volStr.ifEmpty { "0 B" }
-        val volumeBytes = resolveVolumeBytesFast(normalizedVol)
         if (volumeBytes < 0L) {
             skipped++
             return
@@ -782,28 +720,48 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
             if (movements.isEmpty()) {
                 prevDt = dtStr
                 sameSecStart = 0
+                sameSecCounts = null
                 0
             } else {
                 val cmp = dtStr.compareTo(prevDt)
                 if (cmp == 0) {
-                    var count = 0
-                    for (i in sameSecStart until movements.size) {
-                        val m = movements[i]
-                        if (m.volumeRaw == normalizedVol && m.description == descStr) count++
+                    val runLen = movements.size - sameSecStart
+                    if (runLen <= SAME_SEC_MAP_THRESHOLD && sameSecCounts == null) {
+                        var count = 0
+                        for (i in sameSecStart until movements.size) {
+                            val m = movements[i]
+                            if (m.volumeRaw == normalizedVol && m.description == descStr) count++
+                        }
+                        count
+                    } else {
+                        val map = sameSecCounts ?: HashMap<Pair<String, String>, Int>(16).also { m ->
+                            for (i in sameSecStart until movements.size) {
+                                val prev = movements[i]
+                                val pk = prev.volumeRaw to prev.description
+                                m[pk] = (m[pk] ?: 0) + 1
+                            }
+                            sameSecCounts = m
+                        }
+                        val k = normalizedVol to descStr
+                        val prev = map[k] ?: 0
+                        map[k] = prev + 1
+                        prev
                     }
-                    count
                 } else {
                     val dir = if (cmp > 0) 1 else -1
                     if (orderMode == 0) {
                         orderMode = dir
                         prevDt = dtStr
                         sameSecStart = movements.size
+                        sameSecCounts = null
                         0
                     } else if (orderMode == dir) {
                         prevDt = dtStr
                         sameSecStart = movements.size
+                        sameSecCounts = null
                         0
                     } else {
+                        sameSecCounts = null
                         promoteToMap()
                         lookupMapOccIdx(dtStr, normalizedVol, descStr)
                     }
@@ -852,6 +810,7 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
             movements.removeAt(movements.lastIndex)
         }
         skipped = targetSkipped
+        sameSecCounts = null
         if (orderMode == 2) {
             promoteToMap()
         } else if (movements.isEmpty()) {
@@ -868,16 +827,90 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
 }
 
 /**
- * Minimal RFC-8259 streaming UTF-8 JSON scanner over an [InputStream] using a compact 4 KB buffer
- * and zero-allocation key/value matching directly against [charBuf].
+ * Minimal RFC-8259 streaming UTF-8 JSON scanner over an [InputStream] using a compact 16 KB buffer
+ * and zero-copy in-buffer ASCII key/value matching directly against [buf].
  */
 internal class JsonStreamReader(private val input: InputStream) {
-    private val buf = ByteArray(4096)
+    private val buf = ByteArray(16_384)
     private var pos = 0
     private var limit = 0
     private var eof = false
     var charBuf = CharArray(128)
         private set
+
+    companion object {
+        const val KEY_UNKNOWN = 0
+        const val KEY_DATETIME = 1
+        const val KEY_VOLUME = 2
+        const val KEY_DESC = 3
+        const val KEY_AMOUNT = 4
+    }
+
+    /**
+     * Zero-copy in-buffer ASCII key matcher for `movementsDetails` objects; falls back to
+     * [readStringToBuf] only when a key crosses a 16 KB buffer boundary or contains escapes/UTF-8.
+     */
+    fun readKnownMovementKey(): Int {
+        skipWs()
+        if (pos < limit && (buf[pos].toInt() and 0xFF) == '"'.code) {
+            var p = pos + 1
+            while (p < limit) {
+                val b = buf[p].toInt() and 0xFF
+                if (b == '"'.code) {
+                    val start = pos + 1
+                    val len = p - start
+                    pos = p + 1
+                    return matchMovementKeyBytes(start, len)
+                }
+                if (b == '\\'.code || b >= 0x80) break
+                p++
+            }
+        }
+        val kLen = readStringToBuf()
+        return when (kLen) {
+            4 -> if (bufEquals(4, "desc")) KEY_DESC else KEY_UNKNOWN
+            6 -> when {
+                bufEquals(6, "volume") -> KEY_VOLUME
+                bufEquals(6, "amount") -> KEY_AMOUNT
+                else -> KEY_UNKNOWN
+            }
+            8 -> if (bufEquals(8, "dateTime")) KEY_DATETIME else KEY_UNKNOWN
+            else -> KEY_UNKNOWN
+        }
+    }
+
+    private fun matchMovementKeyBytes(start: Int, len: Int): Int = when (len) {
+        4 -> if (buf[start] == 'd'.code.toByte() &&
+            buf[start + 1] == 'e'.code.toByte() &&
+            buf[start + 2] == 's'.code.toByte() &&
+            buf[start + 3] == 'c'.code.toByte()
+        ) KEY_DESC else KEY_UNKNOWN
+        6 -> when (buf[start]) {
+            'v'.code.toByte() -> if (buf[start + 1] == 'o'.code.toByte() &&
+                buf[start + 2] == 'l'.code.toByte() &&
+                buf[start + 3] == 'u'.code.toByte() &&
+                buf[start + 4] == 'm'.code.toByte() &&
+                buf[start + 5] == 'e'.code.toByte()
+            ) KEY_VOLUME else KEY_UNKNOWN
+            'a'.code.toByte() -> if (buf[start + 1] == 'm'.code.toByte() &&
+                buf[start + 2] == 'o'.code.toByte() &&
+                buf[start + 3] == 'u'.code.toByte() &&
+                buf[start + 4] == 'n'.code.toByte() &&
+                buf[start + 5] == 't'.code.toByte()
+            ) KEY_AMOUNT else KEY_UNKNOWN
+            else -> KEY_UNKNOWN
+        }
+        8 -> if (buf[start] == 'd'.code.toByte() &&
+            buf[start + 1] == 'a'.code.toByte() &&
+            buf[start + 2] == 't'.code.toByte() &&
+            buf[start + 3] == 'e'.code.toByte() &&
+            buf[start + 4] == 'T'.code.toByte() &&
+            buf[start + 5] == 'i'.code.toByte() &&
+            buf[start + 6] == 'm'.code.toByte() &&
+            buf[start + 7] == 'e'.code.toByte()
+        ) KEY_DATETIME else KEY_UNKNOWN
+        else -> KEY_UNKNOWN
+    }
 
     fun bufEquals(len: Int, target: String): Boolean {
         if (target.length != len) return false
@@ -979,8 +1012,13 @@ internal class JsonStreamReader(private val input: InputStream) {
     fun readDoubleOrZeroFast(): Double {
         val len = readTrimmedScalarToBuf()
         if (len == 0) return 0.0
-        if (len == 1 && charBuf[0] == '0') return 0.0
-        if (len == 3 && charBuf[0] == '0' && charBuf[1] == '.' && charBuf[2] == '0') return 0.0
+        val start = if (charBuf[0] == '-') 1 else 0
+        val digitsLen = len - start
+        if (digitsLen == 1 && charBuf[start] == '0') return 0.0
+        if (digitsLen == 3 && charBuf[start] == '0' && charBuf[start + 1] == '.' && charBuf[start + 2] == '0') return 0.0
+        if (digitsLen == 4 && charBuf[start] == '0' && charBuf[start + 1] == '.' &&
+            charBuf[start + 2] == '0' && charBuf[start + 3] == '0'
+        ) return 0.0
         return String(charBuf, 0, len).toDoubleOrNull() ?: 0.0
     }
 
@@ -1010,13 +1048,15 @@ internal class JsonStreamReader(private val input: InputStream) {
 
     fun skipWs() {
         while (true) {
-            if (pos >= limit && !fill()) return
-            val b = buf[pos].toInt() and 0xFF
-            if (b == ' '.code || b == '\n'.code || b == '\r'.code || b == '\t'.code) {
-                pos++
-            } else {
-                return
+            while (pos < limit) {
+                val b = buf[pos].toInt() and 0xFF
+                if (b == ' '.code || b == '\n'.code || b == '\r'.code || b == '\t'.code) {
+                    pos++
+                } else {
+                    return
+                }
             }
+            if (!fill()) return
         }
     }
 
@@ -1032,30 +1072,7 @@ internal class JsonStreamReader(private val input: InputStream) {
         consume(':'.code)
     }
 
-    fun readString(): String {
-        skipWs()
-        consume('"'.code)
-        var len = 0
-        while (true) {
-            // Fast ASCII scan directly inside the current byte buffer
-            while (pos < limit) {
-                val b = buf[pos++].toInt() and 0xFF
-                if (b == '"'.code) {
-                    return String(charBuf, 0, len)
-                }
-                if (b == '\\'.code) {
-                    len = appendChar(len, readEscape())
-                    continue
-                }
-                if (b < 0x80) {
-                    len = appendChar(len, b.toChar())
-                } else {
-                    len = appendUtf8Multibyte(len, b)
-                }
-            }
-            if (!fill()) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
-        }
-    }
+    fun readString(): String = String(charBuf, 0, readStringToBuf())
 
     private fun appendChar(len: Int, ch: Char): Int {
         if (len == charBuf.size) {
@@ -1119,20 +1136,7 @@ internal class JsonStreamReader(private val input: InputStream) {
         return len
     }
 
-    private fun readBareToken(): String {
-        var len = 0
-        while (true) {
-            val b = peek()
-            if (b < 0 || b == ','.code || b == '}'.code || b == ']'.code ||
-                b == ' '.code || b == '\n'.code || b == '\r'.code || b == '\t'.code
-            ) {
-                break
-            }
-            advance()
-            len = appendChar(len, b.toChar())
-        }
-        return String(charBuf, 0, len)
-    }
+    private fun readBareToken(): String = String(charBuf, 0, readBareTokenToBuf())
 
     fun readScalarAsStringOrNull(): String? {
         skipWs()
@@ -1150,25 +1154,19 @@ internal class JsonStreamReader(private val input: InputStream) {
         }
     }
 
-    fun readDoubleOrZero(): Double {
-        val raw = readScalarAsStringOrNull()?.trim() ?: return 0.0
-        if (raw == "0" || raw == "0.0" || raw == "0.00") return 0.0
-        return raw.toDoubleOrNull() ?: 0.0
-    }
-
     fun readTruthy(): Boolean {
         skipWs()
         return when (peek()) {
             'n'.code -> {
-                readBareToken()
+                readBareTokenToBuf()
                 false
             }
             't'.code -> {
-                readBareToken()
+                readBareTokenToBuf()
                 true
             }
             'f'.code -> {
-                readBareToken()
+                readBareTokenToBuf()
                 false
             }
             '"'.code -> readString().isNotEmpty()
@@ -1184,37 +1182,32 @@ internal class JsonStreamReader(private val input: InputStream) {
         skipWs()
         when (peek()) {
             '"'.code -> skipString()
-            '{'.code -> {
-                advance()
-                var depth = 1
-                while (depth > 0) {
-                    val b = advance()
-                    if (b < 0) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
-                    when (b) {
-                        '"'.code -> skipStringAfterOpenQuote()
-                        '{'.code -> depth++
-                        '}'.code -> depth--
-                    }
-                }
-            }
-            '['.code -> {
-                advance()
-                var depth = 1
-                while (depth > 0) {
-                    val b = advance()
-                    if (b < 0) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
-                    when (b) {
-                        '"'.code -> skipStringAfterOpenQuote()
-                        '['.code -> depth++
-                        ']'.code -> depth--
-                    }
-                }
-            }
+            '{'.code -> skipBalanced('{'.code, '}'.code)
+            '['.code -> skipBalanced('['.code, ']'.code)
             // A value was expected: EOF or a stray delimiter means a truncated or malformed body.
             // Without this the callers' array/object loops would spin forever on EOF.
-            else -> if (readBareToken().isEmpty()) {
+            else -> if (readBareTokenToBuf() == 0) {
                 throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
             }
+        }
+    }
+
+    private fun skipBalanced(open: Int, close: Int) {
+        advance()
+        var depth = 1
+        while (depth > 0) {
+            while (pos < limit) {
+                val b = buf[pos++].toInt() and 0xFF
+                when (b) {
+                    '"'.code -> skipStringAfterOpenQuote()
+                    open -> depth++
+                    close -> {
+                        depth--
+                        if (depth == 0) return
+                    }
+                }
+            }
+            if (!fill()) throw DashboardError.Api("Risposta MyTIM non in formato JSON valido.")
         }
     }
 

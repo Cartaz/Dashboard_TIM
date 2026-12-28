@@ -1,7 +1,6 @@
 package it.cartaz.dashboardtim.data
 
 import android.content.Context
-import it.cartaz.dashboardtim.core.AggrDatiInfo
 import it.cartaz.dashboardtim.core.AppSettings
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DateRanges
@@ -11,28 +10,36 @@ import it.cartaz.dashboardtim.core.RenewalEvent
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SyncResult
 import it.cartaz.dashboardtim.core.TimDefaults
-import it.cartaz.dashboardtim.core.TimPayloadParser
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 
 data class SyncRequest(
     /** Preferred line; empty or unknown falls back to the account's active line. */
     val msisdn: String = "",
     /** Whether historical months (PROF17/PROF18) should be included when history is missing or month rolled over. */
     val fullHistory: Boolean = true,
-    /** Skip saved token and go straight to interactive login. */
-    val forceLogin: Boolean = false,
-    /** Force re-downloading PROF17/PROF18 even if already synced during the current calendar month. */
-    val forceFullHistory: Boolean = false,
+    /**
+     * When `false` (periodic background syncs), skips `/consistenze` and `/ATTRINN` if they
+     * already succeeded on the same calendar day for the active line.
+     */
+    val refreshAccountMetadata: Boolean = true,
 )
 
 sealed class SyncOutcome {
@@ -44,6 +51,9 @@ sealed class SyncOutcome {
 object SyncService {
 
     private val RENEW_LOCK = Mutex()
+    private val activeSyncCount = AtomicInteger(0)
+
+    fun isSyncInProgress(): Boolean = activeSyncCount.get() > 0
 
     private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
     private val LAST_SYNC_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm")
@@ -63,10 +73,21 @@ object SyncService {
         request: SyncRequest,
         onProgress: (String) -> Unit = {},
     ): SyncOutcome {
-        if (request.forceLogin) {
-            return SyncOutcome.NeedsInteractiveLogin
+        activeSyncCount.incrementAndGet()
+        try {
+            return runAutoSyncInternal(context, storage, sessionStore, request, onProgress)
+        } finally {
+            activeSyncCount.decrementAndGet()
         }
+    }
 
+    private suspend fun runAutoSyncInternal(
+        context: Context,
+        storage: StorageRepository,
+        sessionStore: SessionRepository,
+        request: SyncRequest,
+        onProgress: (String) -> Unit,
+    ): SyncOutcome {
         suspend fun syncWith(token: String): SyncOutcome? = try {
             SyncOutcome.Success(syncWithClient(storage, sessionStore, request, TimApiClient(token), onProgress))
         } catch (_: DashboardError.Auth) {
@@ -151,7 +172,8 @@ object SyncService {
         }
         if (allowAggrShortcut && sig != null && storage.getMetadata("prof16_sig:$msisdn") == sig) {
             // Same calendar day & identical AGGR event count + total usage + finalCR -> zero new blocks.
-            return DownloadedProfile(ParsedMovements(), sig)
+            // Signature is already stored identically: return null to avoid rewriting it.
+            return DownloadedProfile(ParsedMovements(), null)
         }
         val parsed = client.getDataMovementsWithAggr(msisdn, prof, aggr)
         return DownloadedProfile(parsed, sig)
@@ -163,20 +185,51 @@ object SyncService {
         request: SyncRequest,
         client: TimApiClient,
         onProgress: (String) -> Unit = {},
+    ): SyncResult = syncWithClient(
+        storage = storage,
+        sessionStore = sessionStore,
+        request = request,
+        client = client,
+        now = LocalDateTime.now(),
+        onProgress = onProgress,
+    )
+
+    internal suspend fun syncWithClient(
+        storage: StorageRepository,
+        sessionStore: SessionRepository,
+        request: SyncRequest,
+        client: TimApiClient,
+        now: LocalDateTime,
+        onProgress: (String) -> Unit = {},
     ): SyncResult {
-        val now = LocalDateTime.now()
+        activeSyncCount.incrementAndGet()
+        try {
+            return syncWithClientInternal(storage, sessionStore, request, client, now, onProgress)
+        } finally {
+            activeSyncCount.decrementAndGet()
+        }
+    }
+
+    private suspend fun syncWithClientInternal(
+        storage: StorageRepository,
+        sessionStore: SessionRepository,
+        request: SyncRequest,
+        client: TimApiClient,
+        now: LocalDateTime,
+        onProgress: (String) -> Unit,
+    ): SyncResult {
         val todayIso = DateRanges.formatDateIso(now.toLocalDate())
         val thisMonth = now.format(MONTH_YEAR_FMT)
 
         fun selectProfiles(msisdn: String): Triple<List<String>, List<String>, Boolean> {
-            val hasExisting = storage.countMovements(msisdn) > 0L
+            val hasExisting = storage.hasMovements(msisdn)
             val lastSyncVal = storage.lastSync(msisdn)
             val syncedThisMonth = lastSyncVal.length >= 10 && lastSyncVal.substring(3, 10) == thisMonth
             // Closed months only need downloading once per month, and only once they really
             // committed (a skipped PROF17/PROF18 is retried on the next sync).
             val historyDone = storage.getMetadata(historyKey(msisdn)) == thisMonth
-            val needHistory = request.forceFullHistory || !hasExisting || (request.fullHistory && !historyDone)
-            val allowShortcut = hasExisting && syncedThisMonth && !request.forceFullHistory
+            val needHistory = !hasExisting || (request.fullHistory && !historyDone)
+            val allowShortcut = hasExisting && syncedThisMonth
             return if (needHistory) {
                 Triple(TimDefaults.DEFAULT_PROFILES, listOf("PROF16", "PROF17"), false)
             } else {
@@ -184,115 +237,193 @@ object SyncService {
             }
         }
 
+        class SyncDownloads(
+            val msisdn: String,
+            val profiles: List<String>,
+            val renewalProfiles: List<String>,
+            val downloadsJob: CompletableJob,
+            val fatalError: AtomicReference<Throwable?>,
+            val profileJobs: MutableMap<String, Deferred<Result<DownloadedProfile>>>,
+            val renewalJobs: MutableMap<String, Deferred<Result<List<RenewalEvent>>>>,
+        ) {
+            fun cancelAll() = downloadsJob.cancel()
+            fun finish() {
+                // Ensure the explicit SupervisorJob child always terminates so supervisorScope never hangs.
+                downloadsJob.complete()
+            }
+        }
+
+        fun recordFatalError(fatalError: AtomicReference<Throwable?>, e: Throwable) {
+            fatalError.updateAndGet { cur ->
+                when {
+                    cur is DashboardError.Auth -> cur
+                    e is DashboardError.Auth -> e
+                    else -> cur ?: e
+                }
+            }
+        }
+
+        fun CoroutineScope.launchSyncJobs(
+            msisdn: String,
+            profiles: List<String>,
+            renewalProfiles: List<String>,
+            allowShortcut: Boolean,
+        ): SyncDownloads {
+            // Isolate download cancellation from sibling jobs like `/consistenze` during speculative sync.
+            val downloadsJob = SupervisorJob(coroutineContext[Job])
+            val fatalError = AtomicReference<Throwable?>(null)
+            val profileJobs = LinkedHashMap<String, Deferred<Result<DownloadedProfile>>>(profiles.size * 2)
+            for (prof in profiles) {
+                profileJobs[prof] = async(downloadsJob) {
+                    try {
+                        Result.success(downloadProfile(client, storage, msisdn, prof, todayIso, allowShortcut))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        val skippableHistory = e is DashboardError.Unavailable && prof != "PROF16"
+                        if (!skippableHistory) {
+                            // Fail fast: abort slow sibling downloads immediately instead of waiting up to 30s+.
+                            recordFatalError(fatalError, e)
+                            downloadsJob.cancel()
+                        }
+                        Result.failure(e)
+                    }
+                }
+            }
+            val renewalJobs = LinkedHashMap<String, Deferred<Result<List<RenewalEvent>>>>(renewalProfiles.size * 2)
+            for (prof in renewalProfiles) {
+                renewalJobs[prof] = async(downloadsJob) {
+                    try {
+                        Result.success(client.getRenewals(msisdn, prof))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        if (e !is DashboardError.Api) {
+                            recordFatalError(fatalError, e)
+                            downloadsJob.cancel()
+                        }
+                        Result.failure(e)
+                    }
+                }
+            }
+            return SyncDownloads(msisdn, profiles, renewalProfiles, downloadsJob, fatalError, profileJobs, renewalJobs)
+        }
+
+        suspend fun awaitAndCommit(
+            downloads: SyncDownloads,
+            lineReplaced: Boolean,
+            beforeCommit: suspend () -> Unit = {},
+        ): SyncResult = try {
+            beforeCommit()
+            commitDownloadedData(
+                storage = storage,
+                msisdn = downloads.msisdn,
+                lineReplaced = lineReplaced,
+                profiles = downloads.profiles,
+                profileJobs = downloads.profileJobs,
+                renewalProfiles = downloads.renewalProfiles,
+                renewalJobs = downloads.renewalJobs,
+                fatalError = downloads.fatalError,
+                now = now,
+                todayIso = todayIso,
+                accountMetadataRefreshed = true,
+                onCancelOthers = { downloads.cancelAll() },
+                onProgress = onProgress,
+            )
+        } catch (t: Throwable) {
+            downloads.cancelAll()
+            throw t
+        } finally {
+            downloads.finish()
+        }
+
+        suspend fun fetchDefaultLine(lines: List<SimLine>): SyncResult {
+            val defaultLine = lines.firstOrNull { it.active } ?: lines.firstOrNull()
+                ?: throw DashboardError.Api("Nessuna linea mobile attiva trovata sull'account MyTIM.")
+            storage.upsertSimLines(lines)
+            val msisdn = defaultLine.msisdn
+            saveSessionNow(sessionStore, client.authToken, msisdn, now)
+            val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
+            return supervisorScope {
+                onProgress(
+                    if (profiles.size > 1) {
+                        "Scarico consumi in parallelo (${profiles.size} periodi)…"
+                    } else {
+                        "Scarico consumi recenti da MyTIM…"
+                    },
+                )
+                val downloads = launchSyncJobs(msisdn, profiles, renewalProfiles, shortcut)
+                awaitAndCommit(downloads, lineReplaced = true)
+            }
+        }
+
         // Speculative parallel fetch when msisdn is already known (99% of routine refreshes).
         val speculativeMsisdn = request.msisdn.trim()
         if (speculativeMsisdn.isNotEmpty()) {
             val (specProfiles, specRenewalProfiles, allowShortcut) = selectProfiles(speculativeMsisdn)
+
+            // Periodic background fast-path: once SIM lines and renewals already succeeded today,
+            // skip /consistenze and /ATTRINN (1 HTTP call if AGGR unchanged, 2 if DATI changed).
+            if (!request.refreshAccountMetadata &&
+                specProfiles == TimDefaults.QUICK_PROFILES &&
+                allowShortcut &&
+                storage.getMetadata(metaSyncDayKey(speculativeMsisdn)) == todayIso
+            ) {
+                onProgress("Scarico consumi recenti da MyTIM…")
+                val prof16 = try {
+                    downloadProfile(client, storage, speculativeMsisdn, "PROF16", todayIso, allowAggrShortcut = true)
+                } catch (unavailableErr: DashboardError.Unavailable) {
+                    val lines = client.getSimLines()
+                    if (lines.any { it.msisdn == speculativeMsisdn }) throw unavailableErr
+                    return fetchDefaultLine(lines)
+                }
+                saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
+                return commitDownloadedData(
+                    storage = storage,
+                    msisdn = speculativeMsisdn,
+                    lineReplaced = false,
+                    profiles = specProfiles,
+                    profileJobs = mutableMapOf("PROF16" to CompletableDeferred(Result.success(prof16))),
+                    renewalProfiles = emptyList(),
+                    renewalJobs = mutableMapOf(),
+                    fatalError = AtomicReference(null),
+                    now = now,
+                    todayIso = todayIso,
+                    accountMetadataRefreshed = false,
+                    onCancelOthers = {},
+                    onProgress = onProgress,
+                )
+            }
+
             return supervisorScope {
                 onProgress("Connessione e scarico consumi da MyTIM…")
                 val linesJob = async { client.getSimLines() }
-                val profileJobs = specProfiles.associateWith { prof ->
-                    async {
-                        runCatching {
-                            downloadProfile(client, storage, speculativeMsisdn, prof, todayIso, allowShortcut)
-                        }
-                    }
-                }
-                val renewalJobs = specRenewalProfiles.associateWith { prof ->
-                    async { runCatching { client.getRenewals(speculativeMsisdn, prof) } }
-                }
-
+                val downloads = launchSyncJobs(
+                    speculativeMsisdn, specProfiles, specRenewalProfiles, allowShortcut,
+                )
                 val lines: List<SimLine> = try {
                     linesJob.await()
                 } catch (e: Throwable) {
-                    coroutineContext.cancelChildren()
+                    downloads.cancelAll()
                     throw e
                 }
 
-                val defaultLine = lines.firstOrNull { it.active } ?: lines.firstOrNull()
-                if (defaultLine == null) {
-                    coroutineContext.cancelChildren()
-                    throw DashboardError.Api("Nessuna linea mobile attiva trovata sull'account MyTIM.")
-                }
-                storage.upsertSimLines(lines)
-
-                val lineReplaced = lines.none { it.msisdn == speculativeMsisdn }
-                if (!lineReplaced) {
-                    saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
-                    return@supervisorScope commitDownloadedData(
-                        storage = storage,
-                        msisdn = speculativeMsisdn,
-                        lineReplaced = false,
-                        profiles = specProfiles,
-                        profileJobs = profileJobs,
-                        renewalProfiles = specRenewalProfiles,
-                        renewalJobs = renewalJobs,
-                        onCancelOthers = { coroutineContext.cancelChildren() },
-                        onProgress = onProgress,
-                    )
+                if (lines.any { it.msisdn == speculativeMsisdn }) {
+                    return@supervisorScope awaitAndCommit(downloads, lineReplaced = false) {
+                        storage.upsertSimLines(lines)
+                        saveSessionNow(sessionStore, client.authToken, speculativeMsisdn, now)
+                    }
                 }
 
-                // Line changed on account: cancel speculative jobs and fetch for defaultLine
-                coroutineContext.cancelChildren()
-                val msisdn = defaultLine.msisdn
-                saveSessionNow(sessionStore, client.authToken, msisdn, now)
-                val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
-                fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, todayIso, shortcut, onProgress)
+                // Line changed on account (or empty): cancel speculative jobs and fetch for defaultLine
+                downloads.cancelAll()
+                fetchDefaultLine(lines)
             }
         }
 
         // First-time sync (no preferred MSISDN yet): fetch lines first, then all profiles in parallel.
         onProgress("Lettura linea attiva da MyTIM…")
-        val lines = client.getSimLines()
-        val defaultLine = lines.firstOrNull { it.active } ?: lines.firstOrNull()
-            ?: throw DashboardError.Api("Nessuna linea mobile attiva trovata sull'account MyTIM.")
-        storage.upsertSimLines(lines)
-
-        val msisdn = defaultLine.msisdn
-        saveSessionNow(sessionStore, client.authToken, msisdn, now)
-        val (profiles, renewalProfiles, shortcut) = selectProfiles(msisdn)
-        return fetchAndCommit(storage, client, msisdn, true, profiles, renewalProfiles, todayIso, shortcut, onProgress)
-    }
-
-    private suspend fun fetchAndCommit(
-        storage: StorageRepository,
-        client: TimApiClient,
-        msisdn: String,
-        lineReplaced: Boolean,
-        profiles: List<String>,
-        renewalProfiles: List<String>,
-        todayIso: String,
-        allowShortcut: Boolean,
-        onProgress: (String) -> Unit,
-    ): SyncResult = supervisorScope {
-        onProgress(
-            if (profiles.size > 1) {
-                "Scarico consumi in parallelo (${profiles.size} periodi)…"
-            } else {
-                "Scarico consumi recenti da MyTIM…"
-            },
-        )
-        val profileJobs = profiles.associateWith { prof ->
-            async {
-                runCatching {
-                    downloadProfile(client, storage, msisdn, prof, todayIso, allowShortcut)
-                }
-            }
-        }
-        val renewalJobs = renewalProfiles.associateWith { prof ->
-            async { runCatching { client.getRenewals(msisdn, prof) } }
-        }
-        commitDownloadedData(
-            storage = storage,
-            msisdn = msisdn,
-            lineReplaced = lineReplaced,
-            profiles = profiles,
-            profileJobs = profileJobs,
-            renewalProfiles = renewalProfiles,
-            renewalJobs = renewalJobs,
-            onCancelOthers = { coroutineContext.cancelChildren() },
-            onProgress = onProgress,
-        )
+        return fetchDefaultLine(client.getSimLines())
     }
 
     private suspend fun commitDownloadedData(
@@ -300,9 +431,13 @@ object SyncService {
         msisdn: String,
         lineReplaced: Boolean,
         profiles: List<String>,
-        profileJobs: Map<String, Deferred<Result<DownloadedProfile>>>,
+        profileJobs: MutableMap<String, Deferred<Result<DownloadedProfile>>>,
         renewalProfiles: List<String>,
-        renewalJobs: Map<String, Deferred<Result<List<RenewalEvent>>>>,
+        renewalJobs: MutableMap<String, Deferred<Result<List<RenewalEvent>>>>,
+        fatalError: AtomicReference<Throwable?>,
+        now: LocalDateTime,
+        todayIso: String,
+        accountMetadataRefreshed: Boolean,
         onCancelOthers: () -> Unit,
         onProgress: (String) -> Unit,
     ): SyncResult {
@@ -313,8 +448,13 @@ object SyncService {
         var historySkipped = false
 
         // Commit strictly oldest-first so an interrupted sync never leaves a hole behind the newest day.
+        // Removing each Deferred as soon as it is consumed lets GC reclaim committed movement lists immediately.
         val orderedProfiles = profiles.reversed()
         for ((idx, prof) in orderedProfiles.withIndex()) {
+            fatalError.get()?.let {
+                onCancelOthers()
+                throw it
+            }
             val label = when (prof) {
                 "PROF16" -> "Ultimi 30 giorni"
                 "PROF17" -> "Mese precedente"
@@ -322,7 +462,13 @@ object SyncService {
                 else -> prof
             }
             onProgress("Salvataggio consumi (${idx + 1}/${orderedProfiles.size}): $label…")
-            val outcome = profileJobs.getValue(prof).await()
+            val job = profileJobs.remove(prof)!!
+            val outcome = try {
+                job.await()
+            } catch (ce: CancellationException) {
+                coroutineContext.ensureActive() // outer scope cancelled by caller: propagate cancel
+                throw fatalError.get() ?: ce
+            }
             val err = outcome.exceptionOrNull()
             if (err != null) {
                 if (err is DashboardError.Unavailable && prof != "PROF16") {
@@ -331,7 +477,12 @@ object SyncService {
                     continue
                 }
                 onCancelOthers()
-                throw err
+                val preferred = fatalError.get()
+                throw if (preferred is DashboardError.Auth) preferred else err
+            }
+            fatalError.get()?.let {
+                onCancelOthers()
+                throw it
             }
             val downloaded = outcome.getOrThrow()
             val parsed = downloaded.parsed
@@ -340,6 +491,10 @@ object SyncService {
             skipped += parsed.skipped
             if (parsed.missing > 0) {
                 warnings.add("$label: ${parsed.missing} movimenti annunciati da TIM non ricevuti.")
+                if (prof != "PROF16") {
+                    // Partial historical month: retry on the next sync instead of marking history done.
+                    historySkipped = true
+                }
             }
             if (prof == "PROF16" && parsed.missing == 0 && parsed.skipped == 0 && downloaded.prof16Signature != null) {
                 savedProf16Sig = downloaded.prof16Signature
@@ -350,28 +505,48 @@ object SyncService {
             warnings.add("$skipped movimenti non riconosciuti, esclusi.")
         }
 
-        onProgress("Rilevamento data rinnovo offerta…")
-        for (prof in renewalProfiles) {
-            val outcome = renewalJobs.getValue(prof).await()
-            val err = outcome.exceptionOrNull()
-            if (err != null) {
-                if (err is DashboardError.Api) continue
-                if (err is CancellationException) throw err
-                onCancelOthers()
-                throw err
+        var renewalsSucceeded = true
+        val renewal = if (accountMetadataRefreshed) {
+            onProgress("Rilevamento data rinnovo offerta…")
+            for (prof in renewalProfiles) {
+                val job = renewalJobs.remove(prof)!!
+                val outcome = try {
+                    job.await()
+                } catch (ce: CancellationException) {
+                    coroutineContext.ensureActive()
+                    throw fatalError.get() ?: ce
+                }
+                val err = outcome.exceptionOrNull()
+                if (err != null) {
+                    if (err is DashboardError.Api) {
+                        renewalsSucceeded = false
+                        continue
+                    }
+                    onCancelOthers()
+                    throw err
+                }
+                storage.upsertRenewals(outcome.getOrThrow())
             }
-            storage.upsertRenewals(outcome.getOrThrow())
+            RenewalDetection.detectRenewalDay(storage.renewals(msisdn))
+        } else {
+            RenewalDetection.Unknown
         }
-        val renewal = TimPayloadParser.detectRenewalDay(storage.renewals(msisdn))
 
+        val metadataUpdates = LinkedHashMap<String, String>(4)
         if (savedProf16Sig != null) {
-            storage.setMetadata("prof16_sig:$msisdn", savedProf16Sig)
+            metadataUpdates["prof16_sig:$msisdn"] = savedProf16Sig
         }
-        val now = LocalDateTime.now()
         if (!historySkipped && profiles.containsAll(listOf("PROF17", "PROF18"))) {
-            storage.setMetadata(historyKey(msisdn), now.format(MONTH_YEAR_FMT))
+            metadataUpdates[historyKey(msisdn)] = now.format(MONTH_YEAR_FMT)
         }
-        storage.setLastSync(msisdn, now.format(LAST_SYNC_FMT))
+        if (accountMetadataRefreshed &&
+            renewalsSucceeded &&
+            storage.getMetadata(metaSyncDayKey(msisdn)) != todayIso
+        ) {
+            metadataUpdates[metaSyncDayKey(msisdn)] = todayIso
+        }
+        metadataUpdates["last_sync_at:$msisdn"] = now.format(LAST_SYNC_FMT)
+        storage.setMetadataBatch(metadataUpdates)
 
         return SyncResult(
             msisdn = msisdn,
@@ -383,6 +558,7 @@ object SyncService {
     }
 
     private fun historyKey(msisdn: String) = "history_month:$msisdn"
+    private fun metaSyncDayKey(msisdn: String) = "meta_sync_day:$msisdn"
 
     private fun saveSessionNow(
         sessionStore: SessionRepository,
@@ -394,10 +570,14 @@ object SyncService {
         val current = sessionStore.loadSession()
         // Disconnected while this sync was running: don't bring the session back.
         if (!current.hasToken() && current.refreshToken.isEmpty()) return
+        val normalizedToken = authToken.trim()
+        val normalizedMsisdn = msisdn.trim()
+        // Skip KeyStore encrypt + disk rewrite on routine syncs when token and line did not change.
+        if (current.authToken == normalizedToken && current.msisdn == normalizedMsisdn) return
         sessionStore.saveSession(
             current.copy(
-                authToken = authToken,
-                msisdn = msisdn,
+                authToken = normalizedToken,
+                msisdn = normalizedMsisdn,
                 updatedAt = now.format(ISO_DT_FMT),
             ),
         )

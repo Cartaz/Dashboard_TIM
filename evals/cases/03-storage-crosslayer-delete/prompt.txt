@@ -1,0 +1,4 @@
+Aggiungi una funzione per rimuovere dall'archivio locale i movimenti di un singolo giorno:
+1. In `UsageStorage.kt`, aggiungi `fun deleteDayMovements(msisdn: String, isoDate: String): Int` che elimina i movimenti di quella data per la SIM indicata e restituisce il numero di righe eliminate da `data_movements`.
+2. In `DashboardViewModel.kt`, aggiungi `fun removeDayFromArchive(isoDate: String)` che esegue la rimozione in background, aggiorna i dati visualizzati e mostra un toast con il numero di blocchi eliminati (gestendo eventuali errori in modo sicuro).
+Verifica che compili e passi i test unitari.

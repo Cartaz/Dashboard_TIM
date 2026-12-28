@@ -1,0 +1,6 @@
+{
+  "id": "06-settings-concurrent-save",
+  "split": "train",
+  "error_class": "E6-E4-settings-reload-noncancellable",
+  "description": "Mutating a single setting in DashboardViewModel must reload fresh settingsStore.load() on Dispatchers.IO + NonCancellable, avoid clobbering concurrent changes, rethrow CancellationException, and skip redundant SyncScheduler updates."
+}

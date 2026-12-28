@@ -1,11 +1,5 @@
 package it.cartaz.dashboardtim.core
 
-object AppMeta {
-    const val NAME = "dashboard-tim"
-    const val DISPLAY_NAME = "Dashboard TIM"
-    const val VERSION = "2.0.1"
-}
-
 object TimDefaults {
     const val API_BASE_URL = "https://api.tim.it"
     const val MYTIM_TRAFFIC_URL = "https://mytim.tim.it/it/estratto-conto.html#/traffico"
@@ -13,8 +7,8 @@ object TimDefaults {
     const val MYTIM_HOST = "mytim.tim.it"
 
     const val REQUEST_TIMEOUT_SECONDS = 30L
+    const val STREAMING_CALL_TIMEOUT_SECONDS = 180L
     const val CONNECT_TIMEOUT_SECONDS = 10L
-    const val LOGIN_TIMEOUT_SECONDS = 300L
     const val SILENT_REFRESH_TIMEOUT_SECONDS = 20L
 
     /**

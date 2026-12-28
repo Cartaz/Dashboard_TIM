@@ -1,0 +1,1 @@
+In `DashboardViewModel.kt`, aggiungi un metodo `fun updateAutoSyncInterval(hours: Int)` che aggiorna `autoSyncIntervalHours` nelle impostazioni salvate (`settingsStore`), aggiorna lo stato UI e aggiorna la pianificazione di `SyncScheduler` in modo coerente (gestendo eventuali errori di salvataggio con un toast). Verifica che compili e passi i test unitari.

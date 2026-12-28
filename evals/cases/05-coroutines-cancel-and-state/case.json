@@ -1,0 +1,6 @@
+{
+  "id": "05-coroutines-cancel-and-state",
+  "split": "train",
+  "error_class": "E4-E6-coroutine-cancel-main-thread-state",
+  "description": "ViewModel background work must run SQLite/KeyStore on Dispatchers.IO, rethrow CancellationException when catching errors, and mutate StateFlow via _state.update rather than _state.value assignment."
+}

@@ -22,6 +22,7 @@ object TimPalette {
     val TextSecondary = Color(0xFF878787)
     val TextMuted = Color(0xFF636363)
     val Line = Color(0x10FFFFFF)
+    val BorderSubtle = Color(0xFF282828)
 
     val HighlightTop = Color(0x16FFFFFF)
     val ShadowBottom = Color(0x8A000000)
@@ -42,7 +43,7 @@ object TimPalette {
 
 private val DarkColors = darkColorScheme(
     primary = TimPalette.Accent,
-    onPrimary = Color(0xFF141414),
+    onPrimary = TimPalette.Surface,
     primaryContainer = Color(0xFF2B180B),
     onPrimaryContainer = TimPalette.Accent,
     secondary = TimPalette.TextSecondary,

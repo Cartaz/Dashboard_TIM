@@ -29,16 +29,15 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import it.cartaz.dashboardtim.ui.components.AppIcons
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -52,15 +51,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import it.cartaz.dashboardtim.core.AppMeta
+import it.cartaz.dashboardtim.R
+import it.cartaz.dashboardtim.core.ChartPoint
 import it.cartaz.dashboardtim.core.DailyRowItem
 import it.cartaz.dashboardtim.core.DateRanges
 import it.cartaz.dashboardtim.core.PeriodPhase
+import it.cartaz.dashboardtim.core.PeriodSummary
 import it.cartaz.dashboardtim.core.PresetMode
 import it.cartaz.dashboardtim.core.SortMode
 import it.cartaz.dashboardtim.core.VolumeParser
@@ -72,9 +74,12 @@ import it.cartaz.dashboardtim.ui.components.NeuChip
 import it.cartaz.dashboardtim.ui.components.NeuInsetCard
 import it.cartaz.dashboardtim.ui.components.NeuRaisedCard
 import it.cartaz.dashboardtim.ui.components.RowUsageBar
+import it.cartaz.dashboardtim.ui.components.SectionEyebrow
 import it.cartaz.dashboardtim.ui.components.UsageGaugeCanvas
+import it.cartaz.dashboardtim.ui.components.neuTextFieldColors
 import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlinx.coroutines.delay
+import java.time.LocalDate
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,8 +90,7 @@ fun DashboardScreen(
     onOpenCustomRange: () -> Unit,
     onDismissCustomRange: () -> Unit,
     onApplyCustomRange: (String, String) -> Unit,
-    onSyncNow: () -> Unit,
-    onLoginAndSync: () -> Unit,
+    onSync: () -> Unit,
     onCancelSync: () -> Unit,
     onExportCsv: () -> Unit,
     onImportDb: () -> Unit,
@@ -100,6 +104,7 @@ fun DashboardScreen(
     LaunchedEffect(state.syncing) {
         if (!state.syncing) pulledToRefresh = false
     }
+    val isStale = state.isStale()
 
     Box(
         modifier = Modifier
@@ -108,14 +113,15 @@ fun DashboardScreen(
             .statusBarsPadding()
             .navigationBarsPadding(),
     ) {
-        PullToRefreshBox(
-            isRefreshing = pulledToRefresh && state.syncing,
-            onRefresh = {
-                pulledToRefresh = true
-                if (state.hasSession) onSyncNow() else onLoginAndSync()
-            },
-            modifier = Modifier.fillMaxSize(),
-        ) {
+        if (state.initialLoadDone) {
+            PullToRefreshBox(
+                isRefreshing = pulledToRefresh && state.syncing,
+                onRefresh = {
+                    pulledToRefresh = true
+                    onSync()
+                },
+                modifier = Modifier.fillMaxSize(),
+            ) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
@@ -129,8 +135,14 @@ fun DashboardScreen(
                 // Header
                 item(key = "header") {
                     HeaderCard(
-                        state = state,
-                        onSync = { if (state.hasSession) onSyncNow() else onLoginAndSync() },
+                        storageError = state.storageError,
+                        syncing = state.syncing,
+                        syncStatusText = state.syncStatusText,
+                        msisdn = state.msisdn,
+                        lastSyncAt = state.lastSyncAt,
+                        hasData = state.hasData,
+                        isStale = isStale,
+                        onSync = onSync,
                         onCancelSync = onCancelSync,
                         onExportCsv = onExportCsv,
                         onOpenSettings = onOpenSettings,
@@ -140,7 +152,8 @@ fun DashboardScreen(
                 // Period presets strip
                 item(key = "presets") {
                     PresetStrip(
-                        state = state,
+                        presetMode = state.presetMode,
+                        cycleOffset = state.cycleOffset,
                         onSelectPreset = onSelectPreset,
                         onOpenCustomRange = onOpenCustomRange,
                     )
@@ -149,7 +162,9 @@ fun DashboardScreen(
                 // Cycle range bar
                 item(key = "range_bar") {
                     RangeNavigationBar(
-                        state = state,
+                        startDate = state.startDate,
+                        endDate = state.endDate,
+                        renewalDay = state.settings.renewalDay,
                         onStepCycle = onStepCycle,
                     )
                 }
@@ -157,26 +172,37 @@ fun DashboardScreen(
                 if (!state.hasData) {
                     item(key = "welcome") {
                         WelcomeCard(
-                            state = state,
-                            onConnect = { if (state.hasSession) onSyncNow() else onLoginAndSync() },
+                            hasSession = state.hasSession,
+                            syncing = state.syncing,
+                            onConnect = onSync,
                             onImportDb = onImportDb,
                         )
                     }
                 } else {
                     // Hero Gauge Card
                     item(key = "gauge") {
-                        GaugeCard(state = state)
+                        GaugeCard(summary = state.summary)
                     }
 
                     // 2x2 KPI Grid Card
                     item(key = "kpis") {
-                        KpiGridCard(state = state)
+                        KpiGridCard(
+                            summary = state.summary,
+                            isCycle = state.presetMode == PresetMode.CYCLE,
+                            isStale = isStale,
+                            firstDataDate = state.dataBounds.first,
+                            lastDataDate = state.dataBounds.second,
+                            totalMovementsCount = state.totalMovementsCount,
+                            lastRenewalLabel = state.lastRenewalLabel,
+                        )
                     }
 
                     // Daily Bar Chart Card
                     item(key = "chart") {
                         ChartCard(
-                            state = state,
+                            chartPoints = state.chartPoints,
+                            dailyBudgetGb = state.summary.idealDailyBudgetGb(),
+                            selectedDayIso = state.selectedDayIso,
                             onSelectDay = onSelectDay,
                         )
                     }
@@ -184,7 +210,10 @@ fun DashboardScreen(
                     // Daily Detail Header
                     item(key = "daily_header") {
                         DailyListHeaderCard(
-                            state = state,
+                            totalDays = state.summary.totalDays,
+                            totalBlocks = state.summary.totalBlocks,
+                            sortMode = state.sortMode,
+                            hideZeroDays = state.hideZeroDays,
                             onSetSortMode = onSetSortMode,
                             onToggleHideZero = onToggleHideZero,
                         )
@@ -194,6 +223,7 @@ fun DashboardScreen(
                     items(
                         items = state.rows,
                         key = { it.isoDate },
+                        contentType = { "daily_row" },
                     ) { row ->
                         DailyRowCard(
                             item = row,
@@ -203,6 +233,7 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
         }
 
         // Custom Date Range Dialog
@@ -243,24 +274,30 @@ fun DashboardScreen(
 
 @Composable
 private fun HeaderCard(
-    state: DashboardUiState,
+    storageError: String?,
+    syncing: Boolean,
+    syncStatusText: String,
+    msisdn: String,
+    lastSyncAt: String,
+    hasData: Boolean,
+    isStale: Boolean,
     onSync: () -> Unit,
     onCancelSync: () -> Unit,
     onExportCsv: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val subtitle = when {
-        state.storageError != null -> state.storageError
-        state.syncing && state.syncStatusText.isNotEmpty() -> state.syncStatusText
-        state.msisdn.isEmpty() -> "Collega il tuo account MyTIM"
-        state.lastSyncAt.isNotEmpty() ->
-            "${VolumeParser.formatMsisdn(state.msisdn)} · Agg. ${state.lastSyncAt}"
-        else -> VolumeParser.formatMsisdn(state.msisdn)
+        storageError != null -> storageError
+        syncing && syncStatusText.isNotEmpty() -> syncStatusText
+        msisdn.isEmpty() -> "Collega il tuo account MyTIM"
+        lastSyncAt.isNotEmpty() ->
+            "${VolumeParser.formatMsisdn(msisdn)} · Agg. $lastSyncAt"
+        else -> VolumeParser.formatMsisdn(msisdn)
     }
     val subtitleColor = when {
-        state.storageError != null -> TimPalette.Danger
-        state.syncing -> TimPalette.Accent
-        state.isStale() -> TimPalette.GaugeWarn
+        storageError != null -> TimPalette.Danger
+        syncing -> TimPalette.Accent
+        isStale -> TimPalette.GaugeWarn
         else -> TimPalette.TextSecondary
     }
 
@@ -283,7 +320,7 @@ private fun HeaderCard(
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = AppMeta.DISPLAY_NAME,
+                        text = stringResource(R.string.app_name),
                         color = TimPalette.TextPrimary,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -298,7 +335,7 @@ private fun HeaderCard(
                     )
                 }
 
-                if (state.syncing) {
+                if (syncing) {
                     IconButton(onClick = onCancelSync) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
@@ -311,15 +348,15 @@ private fun HeaderCard(
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Aggiorna",
-                            tint = if (state.hasData) TimPalette.TextPrimary else TimPalette.Accent,
+                            tint = if (hasData) TimPalette.TextPrimary else TimPalette.Accent,
                         )
                     }
                 }
 
-                if (state.hasData) {
+                if (hasData) {
                     IconButton(onClick = onExportCsv) {
                         Icon(
-                            imageVector = Icons.Rounded.Download,
+                            imageVector = AppIcons.Download,
                             contentDescription = "Esporta CSV",
                             tint = TimPalette.TextSecondary,
                         )
@@ -335,7 +372,7 @@ private fun HeaderCard(
                 }
             }
 
-            if (state.syncing) {
+            if (syncing) {
                 Spacer(modifier = Modifier.height(8.dp))
                 LinearProgressIndicator(
                     modifier = Modifier
@@ -352,7 +389,8 @@ private fun HeaderCard(
 
 @Composable
 private fun PresetStrip(
-    state: DashboardUiState,
+    presetMode: PresetMode,
+    cycleOffset: Int,
     onSelectPreset: (PresetMode, Int) -> Unit,
     onOpenCustomRange: () -> Unit,
 ) {
@@ -364,32 +402,32 @@ private fun PresetStrip(
     ) {
         NeuChip(
             label = "Ciclo attivo",
-            selected = state.presetMode == PresetMode.CYCLE && state.cycleOffset == 0,
+            selected = presetMode == PresetMode.CYCLE && cycleOffset == 0,
             onClick = { onSelectPreset(PresetMode.CYCLE, 0) },
         )
         NeuChip(
             label = "Ciclo prec.",
-            selected = state.presetMode == PresetMode.CYCLE && state.cycleOffset == -1,
+            selected = presetMode == PresetMode.CYCLE && cycleOffset == -1,
             onClick = { onSelectPreset(PresetMode.CYCLE, -1) },
         )
         NeuChip(
             label = "Ultimi 30 gg",
-            selected = state.presetMode == PresetMode.LAST_30,
+            selected = presetMode == PresetMode.LAST_30,
             onClick = { onSelectPreset(PresetMode.LAST_30, 0) },
         )
         NeuChip(
             label = "Mese corr.",
-            selected = state.presetMode == PresetMode.MONTH_CURR,
+            selected = presetMode == PresetMode.MONTH_CURR,
             onClick = { onSelectPreset(PresetMode.MONTH_CURR, 0) },
         )
         NeuChip(
             label = "Mese scorso",
-            selected = state.presetMode == PresetMode.MONTH_PREV,
+            selected = presetMode == PresetMode.MONTH_PREV,
             onClick = { onSelectPreset(PresetMode.MONTH_PREV, 0) },
         )
         NeuChip(
             label = "Dal – Al",
-            selected = state.presetMode == PresetMode.CUSTOM,
+            selected = presetMode == PresetMode.CUSTOM,
             onClick = onOpenCustomRange,
         )
     }
@@ -397,9 +435,12 @@ private fun PresetStrip(
 
 @Composable
 private fun RangeNavigationBar(
-    state: DashboardUiState,
+    startDate: LocalDate,
+    endDate: LocalDate,
+    renewalDay: Int,
     onStepCycle: (Int) -> Unit,
 ) {
+    val rangeLabel = remember(startDate, endDate) { DateRanges.formatRangeLabelIt(startDate, endDate) }
     NeuRaisedCard(radius = 18.dp, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -428,7 +469,7 @@ private fun RangeNavigationBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = DateRanges.formatRangeLabelIt(state.startDate, state.endDate),
+                        text = rangeLabel,
                         color = TimPalette.TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -436,7 +477,7 @@ private fun RangeNavigationBar(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "Giorno ${state.settings.renewalDay}",
+                        text = "Giorno $renewalDay",
                         color = TimPalette.TextMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
@@ -460,7 +501,8 @@ private fun RangeNavigationBar(
 
 @Composable
 private fun WelcomeCard(
-    state: DashboardUiState,
+    hasSession: Boolean,
+    syncing: Boolean,
     onConnect: () -> Unit,
     onImportDb: () -> Unit,
 ) {
@@ -484,7 +526,7 @@ private fun WelcomeCard(
             }
 
             Text(
-                text = if (state.hasSession) {
+                text = if (hasSession) {
                     "Nessun consumo in archivio"
                 } else {
                     "Collega il tuo account MyTIM"
@@ -507,17 +549,17 @@ private fun WelcomeCard(
 
             NeuChip(
                 label = when {
-                    state.syncing -> "Accesso in corso…"
-                    state.hasSession -> "Scarica i consumi"
+                    syncing -> "Accesso in corso…"
+                    hasSession -> "Scarica i consumi"
                     else -> "Accedi a MyTIM e sincronizza"
                 },
                 selected = false,
                 accent = true,
-                enabled = !state.syncing,
+                enabled = !syncing,
                 onClick = onConnect,
             )
 
-            TextButton(onClick = onImportDb, enabled = !state.syncing) {
+            TextButton(onClick = onImportDb, enabled = !syncing) {
                 Text(
                     text = "Hai già lo storico sul PC? Importa usage.db",
                     color = TimPalette.TextSecondary,
@@ -529,8 +571,7 @@ private fun WelcomeCard(
 }
 
 @Composable
-private fun GaugeCard(state: DashboardUiState) {
-    val summary = state.summary
+private fun GaugeCard(summary: PeriodSummary) {
     val isOver = summary.isOverLimit()
     val remPct = summary.remainingPercent()
     val limitTxt = VolumeParser.formatGb(summary.limitGb, 0)
@@ -557,13 +598,7 @@ private fun GaugeCard(state: DashboardUiState) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "SOGLIA GIGA",
-                        color = TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp,
-                    )
+                    SectionEyebrow(text = "SOGLIA GIGA", letterSpacing = 1.sp)
                     Text(
                         text = "Giga rimanenti",
                         color = TimPalette.TextPrimary,
@@ -596,11 +631,9 @@ private fun GaugeCard(state: DashboardUiState) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(top = 18.dp),
                 ) {
-                    Text(
+                    SectionEyebrow(
                         text = eyebrow,
                         color = if (isOver) TimPalette.Danger else TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp,
                     )
                     Text(
@@ -634,11 +667,17 @@ private fun GaugeCard(state: DashboardUiState) {
 }
 
 @Composable
-private fun KpiGridCard(state: DashboardUiState) {
-    val summary = state.summary
+private fun KpiGridCard(
+    summary: PeriodSummary,
+    isCycle: Boolean,
+    isStale: Boolean,
+    firstDataDate: LocalDate?,
+    lastDataDate: LocalDate?,
+    totalMovementsCount: Long,
+    lastRenewalLabel: String,
+) {
     val isOver = summary.isOverLimit()
-    val isCycle = state.presetMode == PresetMode.CYCLE
-    val projOver = isCycle && summary.elapsedDays > 0 && summary.projectedTotalGb() > summary.limitGb
+    val projOver = isCycle && summary.isProjectedOverLimit()
 
     val avgVal = "${VolumeParser.formatGb(summary.avgDailyGb(), 2)}/g"
     val budgetSub = "Budget: ${VolumeParser.formatGb(summary.idealDailyBudgetGb(), 2)}/g"
@@ -649,7 +688,7 @@ private fun KpiGridCard(state: DashboardUiState) {
         else -> {
             val sub = when {
                 summary.remainingDays == 1 -> "per l'ultimo giorno"
-                state.isStale() && summary.elapsedDays > 0 ->
+                isStale && summary.elapsedDays > 0 ->
                     "${summary.remainingDays} gg dopo il ${DateRanges.formatDateShortIt(summary.dataThrough)}"
                 else -> "per i prossimi ${summary.remainingDays} giorni"
             }
@@ -676,14 +715,12 @@ private fun KpiGridCard(state: DashboardUiState) {
         VolumeParser.formatGb(p.totalGb(), 2) to DateRanges.formatDateShortIt(p.day)
     } ?: ("—" to "Nessun dato nel periodo")
 
-    val archiveText = state.dataBounds.let { (first, last) ->
-        if (first != null && last != null) {
-            "Archivio: ${DateRanges.formatDateIt(first)} – ${DateRanges.formatDateIt(last)} · ${
-                VolumeParser.formatIntIt(state.totalMovementsCount)
-            } blocchi"
-        } else {
-            "Archivio locale vuoto"
-        }
+    val archiveText = if (firstDataDate != null && lastDataDate != null) {
+        "Archivio: ${DateRanges.formatDateIt(firstDataDate)} – ${DateRanges.formatDateIt(lastDataDate)} · ${
+            VolumeParser.formatIntIt(totalMovementsCount)
+        } blocchi"
+    } else {
+        "Archivio locale vuoto"
     }
 
     NeuRaisedCard(radius = 26.dp, contentPadding = PaddingValues(16.dp)) {
@@ -750,9 +787,9 @@ private fun KpiGridCard(state: DashboardUiState) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (state.lastRenewalLabel.isNotEmpty()) {
+                if (lastRenewalLabel.isNotEmpty()) {
                     Text(
-                        text = "Ultimo rinnovo: ${state.lastRenewalLabel}",
+                        text = "Ultimo rinnovo: $lastRenewalLabel",
                         color = TimPalette.TextMuted,
                         fontSize = 10.5.sp,
                         maxLines = 1,
@@ -781,11 +818,9 @@ private fun KpiTile(
         modifier = modifier,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(
+            SectionEyebrow(
                 text = eyebrow,
-                color = TimPalette.TextMuted,
                 fontSize = 9.5.sp,
-                fontWeight = FontWeight.Bold,
                 letterSpacing = 0.7.sp,
                 maxLines = 1,
             )
@@ -810,10 +845,12 @@ private fun KpiTile(
 
 @Composable
 private fun ChartCard(
-    state: DashboardUiState,
+    chartPoints: List<ChartPoint>,
+    dailyBudgetGb: Double,
+    selectedDayIso: String,
     onSelectDay: (String) -> Unit,
 ) {
-    val budgetLabel = "${VolumeParser.formatGb(state.summary.idealDailyBudgetGb(), 2)}/g"
+    val budgetLabel = remember(dailyBudgetGb) { "${VolumeParser.formatGb(dailyBudgetGb, 2)}/g" }
     NeuRaisedCard(radius = 26.dp, contentPadding = PaddingValues(16.dp)) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -821,13 +858,7 @@ private fun ChartCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "ANDAMENTO GIORNALIERO",
-                        color = TimPalette.TextMuted,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.sp,
-                    )
+                    SectionEyebrow(text = "ANDAMENTO GIORNALIERO", letterSpacing = 1.sp)
                     Text(
                         text = "Consumo giorno per giorno",
                         color = TimPalette.TextPrimary,
@@ -844,9 +875,9 @@ private fun ChartCard(
             }
             Spacer(modifier = Modifier.height(10.dp))
             DailyBarChartCanvas(
-                points = state.chartPoints,
-                dailyBudgetGb = state.summary.idealDailyBudgetGb(),
-                selectedIso = state.selectedDayIso,
+                points = chartPoints,
+                dailyBudgetGb = dailyBudgetGb,
+                selectedIso = selectedDayIso,
                 onSelectDay = onSelectDay,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -856,13 +887,16 @@ private fun ChartCard(
 
 @Composable
 private fun DailyListHeaderCard(
-    state: DashboardUiState,
+    totalDays: Int,
+    totalBlocks: Long,
+    sortMode: SortMode,
+    hideZeroDays: Boolean,
     onSetSortMode: (SortMode) -> Unit,
     onToggleHideZero: () -> Unit,
 ) {
-    val meta = "${state.summary.totalDays} giorni · ${
-        VolumeParser.formatIntIt(state.summary.totalBlocks)
-    } blocchi TIM"
+    val meta = remember(totalDays, totalBlocks) {
+        "$totalDays giorni · ${VolumeParser.formatIntIt(totalBlocks)} blocchi TIM"
+    }
 
     NeuRaisedCard(radius = 22.dp, contentPadding = PaddingValues(14.dp)) {
         Column(
@@ -870,13 +904,7 @@ private fun DailyListHeaderCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Column {
-                Text(
-                    text = "DETTAGLIO GIORNALIERO",
-                    color = TimPalette.TextMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                )
+                SectionEyebrow(text = "DETTAGLIO GIORNALIERO", letterSpacing = 1.sp)
                 Text(
                     text = meta,
                     color = TimPalette.TextSecondary,
@@ -892,22 +920,22 @@ private fun DailyListHeaderCard(
             ) {
                 NeuChip(
                     label = "Recenti",
-                    selected = state.sortMode == SortMode.DATE_DESC,
+                    selected = sortMode == SortMode.DATE_DESC,
                     onClick = { onSetSortMode(SortMode.DATE_DESC) },
                 )
                 NeuChip(
                     label = "Cronologico",
-                    selected = state.sortMode == SortMode.DATE_ASC,
+                    selected = sortMode == SortMode.DATE_ASC,
                     onClick = { onSetSortMode(SortMode.DATE_ASC) },
                 )
                 NeuChip(
                     label = "Più alti",
-                    selected = state.sortMode == SortMode.USAGE_DESC,
+                    selected = sortMode == SortMode.USAGE_DESC,
                     onClick = { onSetSortMode(SortMode.USAGE_DESC) },
                 )
                 NeuChip(
-                    label = if (state.hideZeroDays) "Mostra 0 GB" else "Solo attivi",
-                    selected = state.hideZeroDays,
+                    label = if (hideZeroDays) "Mostra 0 GB" else "Solo attivi",
+                    selected = hideZeroDays,
                     onClick = onToggleHideZero,
                 )
             }
@@ -992,15 +1020,7 @@ private fun CustomRangeDialog(
     var fromText by remember { mutableStateOf(initialStart) }
     var toText by remember { mutableStateOf(initialEnd) }
 
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedTextColor = TimPalette.TextPrimary,
-        unfocusedTextColor = TimPalette.TextPrimary,
-        focusedContainerColor = TimPalette.SurfaceInset,
-        unfocusedContainerColor = TimPalette.SurfaceInset,
-        focusedBorderColor = TimPalette.Accent,
-        unfocusedBorderColor = Color(0xFF2C2C2C),
-        cursorColor = TimPalette.Accent,
-    )
+    val fieldColors = neuTextFieldColors()
 
     AlertDialog(
         onDismissRequest = onDismiss,

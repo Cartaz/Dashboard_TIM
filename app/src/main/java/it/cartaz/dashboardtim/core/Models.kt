@@ -1,14 +1,5 @@
 package it.cartaz.dashboardtim.core
 
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.longOrNull
-import kotlinx.serialization.json.put
 import java.time.LocalDate
 import kotlin.math.max
 import kotlin.math.round
@@ -19,7 +10,6 @@ sealed class DashboardError(override val message: String) : Exception(message) {
 
     /** MyTIM answered, but says it has no data for the request. */
     class Unavailable(message: String) : DashboardError(message)
-    class Cancelled : DashboardError("Operazione annullata.")
     class Storage(message: String) : DashboardError(message)
     class Io(message: String) : DashboardError(message)
 }
@@ -96,11 +86,6 @@ data class PeriodSummary(
     fun overLimitGb(): Double = max(usedGb() - limitGb, 0.0)
     fun isOverLimit(): Boolean = usedGb() > limitGb
 
-    fun usagePercent(): Double {
-        if (limitGb <= 0.0) return 0.0
-        return (usedGb() / limitGb) * 100.0
-    }
-
     fun remainingPercent(): Double {
         if (limitGb <= 0.0) return 0.0
         return ((remainingGb() / limitGb) * 100.0).coerceIn(0.0, 100.0)
@@ -125,7 +110,20 @@ data class PeriodSummary(
         if (elapsedDays <= 0) return usedGb()
         return avgDailyGb() * totalDays.toDouble()
     }
+
+    fun isProjectedOverLimit(): Boolean = elapsedDays > 0 && projectedTotalGb() > limitGb
+
+    fun isStale(hasData: Boolean, today: LocalDate = LocalDate.now()): Boolean =
+        hasData && phase == PeriodPhase.CURRENT && dataThrough.isBefore(today)
 }
+
+data class ParsedMovements(
+    val movements: List<DataMovement> = emptyList(),
+    /** Rows dropped because their date or volume could not be read. */
+    val skipped: Int = 0,
+    /** Rows MyTIM announced but never sent. */
+    val missing: Int = 0,
+)
 
 sealed class RenewalDetection {
     data object Unknown : RenewalDetection()
@@ -133,6 +131,41 @@ sealed class RenewalDetection {
 
     /** Several offers renew on different days: the choice is the user's. */
     data object Ambiguous : RenewalDetection()
+
+    companion object {
+        private fun sameRenewalDay(a: LocalDate, b: LocalDate): Boolean {
+            fun clampedTo(day: Int, other: LocalDate): Boolean =
+                minOf(day, other.lengthOfMonth()) == other.dayOfMonth
+            return clampedTo(a.dayOfMonth, b) || clampedTo(b.dayOfMonth, a)
+        }
+
+        /**
+         * Renewal day implied by the stored renewals, newest first.
+         *
+         * A line can renew several offers (e.g. base plan and data add-on). When another offer renewed
+         * on a different day in the two months before the latest event, the choice is the user's. A
+         * renewal on the last day of a short month is clamped, so the highest recent day of that
+         * offer wins.
+         */
+        fun detectRenewalDay(newestFirst: List<RenewalEvent>): RenewalDetection {
+            val latest = newestFirst.firstOrNull() ?: return Unknown
+            val latestDate = DateRanges.parseIsoDate(latest.eventDate) ?: return Unknown
+
+            val recentFrom = latestDate.minusDays(62)
+            var sameOfferMax = latestDate.dayOfMonth
+            for (event in newestFirst) {
+                val date = DateRanges.parseIsoDate(event.eventDate) ?: continue
+                if (date.isBefore(recentFrom)) continue
+                if (event.description == latest.description) {
+                    sameOfferMax = maxOf(sameOfferMax, date.dayOfMonth)
+                } else if (!sameRenewalDay(date, latestDate)) {
+                    return Ambiguous
+                }
+            }
+            val clamped = latestDate.dayOfMonth == latestDate.lengthOfMonth()
+            return Day(if (clamped) sameOfferMax else latestDate.dayOfMonth)
+        }
+    }
 }
 
 data class SyncResult(
@@ -178,46 +211,83 @@ data class AppSettings(
 
     fun toJsonStr(): String {
         val norm = normalized()
-        val obj = buildJsonObject {
-            put("monthly_limit_gb", norm.monthlyLimitGb)
-            put("renewal_day", norm.renewalDay)
-            put("auto_detect_renewal_day", norm.autoDetectRenewalDay)
-            put("sync_history_months", norm.syncHistoryMonths)
-            put("active_msisdn", norm.activeMsisdn)
-            put("auto_sync_interval_hours", norm.autoSyncIntervalHours)
+        return buildString(192) {
+            append("{\n    \"monthly_limit_gb\": ").append(norm.monthlyLimitGb)
+            append(",\n    \"renewal_day\": ").append(norm.renewalDay)
+            append(",\n    \"auto_detect_renewal_day\": ").append(norm.autoDetectRenewalDay)
+            append(",\n    \"sync_history_months\": ").append(norm.syncHistoryMonths)
+            append(",\n    \"active_msisdn\": ")
+            FlatJson.appendQuotedString(this, norm.activeMsisdn)
+            append(",\n    \"auto_sync_interval_hours\": ").append(norm.autoSyncIntervalHours)
+            append("\n}")
         }
-        return prettyJson.encodeToString(JsonObject.serializer(), obj)
     }
 
     companion object {
-        private val prettyJson = Json { prettyPrint = true }
-
         /** Tolerant parser: ignores unknown keys and falls back to defaults for malformed fields. */
-        fun fromJsonStr(raw: String): AppSettings {
-            val obj = runCatching {
-                Json.parseToJsonElement(raw) as? JsonObject
-            }.getOrNull() ?: return AppSettings()
+        fun fromJsonStr(raw: String): AppSettings = parseJsonObjectOrNull(raw) ?: AppSettings()
 
-            var s = AppSettings()
-            (obj["monthly_limit_gb"] as? JsonPrimitive)?.doubleOrNull?.let {
-                s = s.copy(monthlyLimitGb = it)
+        /** Single-pass strict RFC-8259 object parse returning null when [raw] is not a valid JSON object. */
+        internal fun parseJsonObjectOrNull(raw: String): AppSettings? {
+            val defaults = AppSettings()
+            var monthlyLimitGb = defaults.monthlyLimitGb
+            var renewalDay = defaults.renewalDay
+            var autoDetectRenewalDay = defaults.autoDetectRenewalDay
+            var syncHistoryMonths = defaults.syncHistoryMonths
+            var activeMsisdn = defaults.activeMsisdn
+            var autoSyncIntervalHours = defaults.autoSyncIntervalHours
+
+            val valid = FlatJson.parseObject(raw) { key, kind, value ->
+                when (key) {
+                    "monthly_limit_gb" -> {
+                        monthlyLimitGb = if (kind == FlatJson.ValueKind.NUMBER || kind == FlatJson.ValueKind.STRING) {
+                            value.toDoubleOrNull() ?: defaults.monthlyLimitGb
+                        } else {
+                            defaults.monthlyLimitGb
+                        }
+                    }
+                    "renewal_day" -> {
+                        renewalDay = if (kind == FlatJson.ValueKind.NUMBER || kind == FlatJson.ValueKind.STRING) {
+                            value.toIntOrNull() ?: defaults.renewalDay
+                        } else {
+                            defaults.renewalDay
+                        }
+                    }
+                    "auto_detect_renewal_day" -> {
+                        autoDetectRenewalDay = if (kind == FlatJson.ValueKind.BOOLEAN || kind == FlatJson.ValueKind.STRING) {
+                            FlatJson.parseBooleanOrNull(value) ?: defaults.autoDetectRenewalDay
+                        } else {
+                            defaults.autoDetectRenewalDay
+                        }
+                    }
+                    "sync_history_months" -> {
+                        syncHistoryMonths = if (kind == FlatJson.ValueKind.BOOLEAN || kind == FlatJson.ValueKind.STRING) {
+                            FlatJson.parseBooleanOrNull(value) ?: defaults.syncHistoryMonths
+                        } else {
+                            defaults.syncHistoryMonths
+                        }
+                    }
+                    "active_msisdn" -> {
+                        activeMsisdn = if (kind == FlatJson.ValueKind.STRING) value else defaults.activeMsisdn
+                    }
+                    "auto_sync_interval_hours" -> {
+                        autoSyncIntervalHours = if (kind == FlatJson.ValueKind.NUMBER || kind == FlatJson.ValueKind.STRING) {
+                            value.toIntOrNull() ?: defaults.autoSyncIntervalHours
+                        } else {
+                            defaults.autoSyncIntervalHours
+                        }
+                    }
+                }
             }
-            (obj["renewal_day"] as? JsonPrimitive)?.intOrNull?.let {
-                s = s.copy(renewalDay = it.coerceIn(1, 31))
-            }
-            (obj["auto_detect_renewal_day"] as? JsonPrimitive)?.booleanOrNull?.let {
-                s = s.copy(autoDetectRenewalDay = it)
-            }
-            (obj["sync_history_months"] as? JsonPrimitive)?.booleanOrNull?.let {
-                s = s.copy(syncHistoryMonths = it)
-            }
-            (obj["active_msisdn"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let {
-                s = s.copy(activeMsisdn = it)
-            }
-            (obj["auto_sync_interval_hours"] as? JsonPrimitive)?.intOrNull?.let {
-                s = s.copy(autoSyncIntervalHours = it)
-            }
-            return s.normalized()
+            if (!valid) return null
+            return AppSettings(
+                monthlyLimitGb = monthlyLimitGb,
+                renewalDay = renewalDay,
+                autoDetectRenewalDay = autoDetectRenewalDay,
+                syncHistoryMonths = syncHistoryMonths,
+                activeMsisdn = activeMsisdn,
+                autoSyncIntervalHours = autoSyncIntervalHours,
+            ).normalized()
         }
     }
 }
@@ -233,7 +303,7 @@ data class SavedSession(
     /** Epoch seconds when [refreshToken] expires; 0 = unknown. */
     val refreshExpiresAt: Long = 0L,
 ) {
-    fun hasToken(): Boolean = authToken.trim().isNotEmpty()
+    fun hasToken(): Boolean = authToken.isNotBlank()
 
     fun hasRefreshToken(nowEpochSec: Long): Boolean =
         refreshToken.isNotBlank() && (refreshExpiresAt == 0L || refreshExpiresAt > nowEpochSec + 30)
@@ -242,37 +312,47 @@ data class SavedSession(
     fun accessExpired(nowEpochSec: Long, marginSec: Long = 60): Boolean =
         accessExpiresAt != 0L && accessExpiresAt <= nowEpochSec + marginSec
 
-    fun toJsonStr(): String {
-        val obj = buildJsonObject {
-            put("auth_token", authToken.trim())
-            put("msisdn", msisdn.trim())
-            put("updated_at", updatedAt.trim())
-            put("refresh_token", refreshToken.trim())
-            put("access_expires_at", accessExpiresAt)
-            put("refresh_expires_at", refreshExpiresAt)
-        }
-        return Json.encodeToString(JsonObject.serializer(), obj)
+    fun toJsonStr(): String = buildString(256) {
+        append("{\"auth_token\":")
+        FlatJson.appendQuotedString(this, authToken.trim())
+        append(",\"msisdn\":")
+        FlatJson.appendQuotedString(this, msisdn.trim())
+        append(",\"updated_at\":")
+        FlatJson.appendQuotedString(this, updatedAt.trim())
+        append(",\"refresh_token\":")
+        FlatJson.appendQuotedString(this, refreshToken.trim())
+        append(",\"access_expires_at\":").append(accessExpiresAt)
+        append(",\"refresh_expires_at\":").append(refreshExpiresAt)
+        append('}')
     }
 
     companion object {
         fun fromJsonStr(raw: String): SavedSession {
-            val obj = runCatching {
-                Json.parseToJsonElement(raw) as? JsonObject
-            }.getOrNull() ?: return SavedSession()
+            var authToken = ""
+            var msisdn = ""
+            var updatedAt = ""
+            var refreshToken = ""
+            var accessExpiresAt = 0L
+            var refreshExpiresAt = 0L
 
-            fun str(key: String): String =
-                (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
-
-            fun long(key: String): Long =
-                (obj[key] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull ?: 0L
-
+            val valid = FlatJson.parseObject(raw) { key, kind, value ->
+                when (key) {
+                    "auth_token" -> authToken = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "msisdn" -> msisdn = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "updated_at" -> updatedAt = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "refresh_token" -> refreshToken = if (kind == FlatJson.ValueKind.STRING) value.trim() else ""
+                    "access_expires_at" -> accessExpiresAt = if (kind == FlatJson.ValueKind.NUMBER) value.toLongOrNull() ?: 0L else 0L
+                    "refresh_expires_at" -> refreshExpiresAt = if (kind == FlatJson.ValueKind.NUMBER) value.toLongOrNull() ?: 0L else 0L
+                }
+            }
+            if (!valid) return SavedSession()
             return SavedSession(
-                authToken = str("auth_token"),
-                msisdn = str("msisdn"),
-                updatedAt = str("updated_at"),
-                refreshToken = str("refresh_token"),
-                accessExpiresAt = long("access_expires_at"),
-                refreshExpiresAt = long("refresh_expires_at"),
+                authToken = authToken,
+                msisdn = msisdn,
+                updatedAt = updatedAt,
+                refreshToken = refreshToken,
+                accessExpiresAt = accessExpiresAt,
+                refreshExpiresAt = refreshExpiresAt,
             )
         }
     }
@@ -296,7 +376,6 @@ data class DailyRowItem(
     val isoDate: String,
     val dateLabel: String,
     val formattedVolume: String,
-    val blockCount: Long,
     val blocksLabel: String,
     val ratio: Float,
     val isToday: Boolean,
@@ -311,5 +390,4 @@ data class ChartPoint(
     val gb: Double,
     val blocks: Long,
     val isToday: Boolean,
-    val isPeak: Boolean,
 )
