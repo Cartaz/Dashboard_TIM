@@ -41,13 +41,21 @@ data class WidgetSnapshot(
             val (startDate, endDate) = DateRanges.billingCycleForDate(today, settings.renewalDay, 0)
             val cycleLabel = DateRanges.formatRangeShortIt(startDate, endDate)
 
+            var dbError = false
             // Lazy fallback avoids KeyStore/session lookup and sim_lines query when activeMsisdn is configured.
             val msisdn = settings.activeMsisdn
                 .ifEmpty { app.sessionStore.loadSession().msisdn }
-                .ifEmpty { runCatching { storage.listSimLines().firstOrNull()?.msisdn.orEmpty() }.getOrDefault("") }
+                .ifEmpty {
+                    try {
+                        storage.listSimLines().firstOrNull()?.msisdn.orEmpty()
+                    } catch (_: Exception) {
+                        dbError = true
+                        ""
+                    }
+                }
 
             val dbSnap = msisdn.takeIf { it.isNotEmpty() }?.let {
-                runCatching {
+                try {
                     storage.readWidgetCycleSnapshot(
                         msisdn = it,
                         startDate = startDate,
@@ -55,7 +63,10 @@ data class WidgetSnapshot(
                         limitGb = settings.monthlyLimitGb,
                         today = today,
                     )
-                }.getOrNull()
+                } catch (_: Exception) {
+                    dbError = true
+                    null
+                }
             }
 
             val hasData = dbSnap?.hasData ?: false
@@ -65,6 +76,7 @@ data class WidgetSnapshot(
             )
 
             val isStale = summary.isStale(hasData, today)
+            val effectiveError = status.lastError.ifEmpty { if (dbError) "Errore archivio" else "" }
 
             // Skip formatting 30-day ChartPoints when no large widget needs the bar chart or archive is empty.
             val recentPoints = if (includeChart && hasData) {
@@ -99,7 +111,7 @@ data class WidgetSnapshot(
                 isStale = isStale,
                 isSyncing = status.isSyncing,
                 needsLogin = status.needsLogin,
-                lastError = status.lastError,
+                lastError = effectiveError,
                 recentPoints = recentPoints,
             )
         }

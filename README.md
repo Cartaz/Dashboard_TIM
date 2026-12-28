@@ -1,6 +1,6 @@
 # Dashboard TIM
 
-App Android nativa (**Kotlin + Jetpack Compose + Home Screen Widget**) per tenere d'occhio i Giga rimanenti della propria linea TIM, pensata per Pixel e dispositivi Android 8.0+ (API 26–35).
+App Android nativa (**Kotlin + Jetpack Compose + Home Screen Widget**) per tenere d'occhio i Giga rimanenti della propria linea TIM, pensata per Pixel e dispositivi Android 12+ (API 31–35).
 
 ## Funzionalità
 
