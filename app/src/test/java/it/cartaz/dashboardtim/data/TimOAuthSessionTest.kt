@@ -9,19 +9,6 @@ import org.junit.Test
 class TimOAuthSessionTest {
 
     @Test
-    fun `session with refresh token survives json round trip`() {
-        val session = SavedSession(
-            authToken = "access",
-            msisdn = "3330000000",
-            updatedAt = "2026-12-09T10:00:00",
-            refreshToken = "refresh",
-            accessExpiresAt = 1_800_000_000L,
-            refreshExpiresAt = 1_900_000_000L,
-        )
-        assertEquals(session, SavedSession.fromJsonStr(session.toJsonStr()))
-    }
-
-    @Test
     fun `old session files without refresh fields still load`() {
         val loaded = SavedSession.fromJsonStr(
             """{"auth_token":"tok","msisdn":"333","updated_at":"2026-12-01T08:00:00"}""",

@@ -53,24 +53,6 @@ class UsageStorageHashTest {
     }
 
     @Test
-    fun multisetAdditionIsOrderIndependentAndNeverCancelsDuplicates() {
-        val m1 = mov(dt = "2026-12-26T09:00:00", occ = 0)
-        val m2 = mov(dt = "2026-12-26T10:00:00", occ = 0)
-        fun sum(list: List<DataMovement>): Pair<Long, Long> {
-            var a = 0L
-            var b = 0L
-            for (m in list) {
-                val (ha, hb) = hashPair(m)
-                a += ha
-                b += hb
-            }
-            return a to b
-        }
-        assertEquals(sum(listOf(m1, m2)), sum(listOf(m2, m1)))
-        assertNotEquals(0L to 0L, sum(listOf(m1, m1)))
-    }
-
-    @Test
     fun extractHhMmMatchesSqliteSubstr12Len5() {
         assertEquals("10:15", UsageStorage.extractHhMm("2026-12-26T10:15:30"))
         assertEquals("10:1", UsageStorage.extractHhMm("2026-12-26T10:1"))

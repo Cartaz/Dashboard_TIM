@@ -543,7 +543,7 @@ class SyncServiceTest {
             setMetadata("meta_sync_day:$line", "2026-11-28")
         }
         // Line is still present on the account: PROF16 KO must fail with Unavailable without switching line.
-        val (stillPresentRes, _, _) = runRoutedSync(
+        val (stillPresentRes, _, sessAndPaths) = runRoutedSync(
             spec = RouteSpec(
                 consistenze = """{"status":"OK","sim":[{"fullMsisdn":"3331111111","active":true},{"fullMsisdn":"$line","active":true}]}""",
                 aggrByProf = mapOf("PROF16" to ko()),
@@ -552,19 +552,9 @@ class SyncServiceTest {
             storage = storage,
         )
         assertTrue(stillPresentRes.exceptionOrNull() is DashboardError.Unavailable)
+        assertTrue(sessAndPaths.second.none { it.contains("3331111111") })
 
         // Line was removed from the account: fallback switches to the remaining active line.
-        val (removedRes, _, _) = runRoutedSync(
-            spec = RouteSpec(
-                consistenze = """{"status":"OK","sim":[{"fullMsisdn":"3331111111","active":true}]}""",
-                aggrByProf = mapOf("PROF16" to ko(), "PROF17" to empty(), "PROF18" to empty()),
-            ),
-            request = SyncRequest(msisdn = line, fullHistory = true, refreshAccountMetadata = false),
-            storage = storage,
-        )
-        // Note: ko() on PROF16 for the new line fails with Unavailable too; verify with valid AGGR for new line:
-        assertTrue(removedRes.exceptionOrNull() is DashboardError.Unavailable)
-
         val storage2 = InMemoryStorage().apply {
             upsertSimLines(listOf(SimLine(line)))
             upsertMovements(

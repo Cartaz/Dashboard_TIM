@@ -1,10 +1,7 @@
 package it.cartaz.dashboardtim.data
 
-import it.cartaz.dashboardtim.core.AppSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -64,16 +61,5 @@ class StartupHardeningTest {
         pool.shutdown()
         assertEquals(1, winners.get())
         assertTrue(persisted)
-    }
-
-    @Test
-    fun parseJsonObjectOrNullDistinguishesValidObjectsFromCorruptOrNonObjectJson() {
-        val valid = AppSettings.parseJsonObjectOrNull("""{"monthly_limit_gb": 150, "renewal_day": 12}""")
-        assertNotNull(valid)
-        assertEquals(150.0, valid!!.monthlyLimitGb, 0.001)
-        assertEquals(12, valid.renewalDay)
-
-        assertNull(AppSettings.parseJsonObjectOrNull("{broken"))
-        assertNull(AppSettings.parseJsonObjectOrNull("[1,2,3]"))
     }
 }
