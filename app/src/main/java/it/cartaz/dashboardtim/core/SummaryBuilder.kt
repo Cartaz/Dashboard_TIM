@@ -62,7 +62,9 @@ object SummaryBuilder {
         val remainingDays = when {
             phase == PeriodPhase.PAST -> 0
             phase == PeriodPhase.CURRENT && elapsedDays == 0 -> DateRanges.daysInclusive(today, endDate)
-            phase == PeriodPhase.CURRENT -> (totalDays - elapsedDays).coerceAtLeast(1)
+            // Today is still running even when already synced: count it among the remaining days.
+            phase == PeriodPhase.CURRENT ->
+                DateRanges.daysInclusive(minDate(dataThrough.plusDays(1), today), endDate).coerceAtLeast(1)
             else -> totalDays
         }
 

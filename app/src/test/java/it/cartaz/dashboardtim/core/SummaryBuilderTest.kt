@@ -39,7 +39,7 @@ class SummaryBuilderTest {
         )
         assertEquals(3, summary.totalDays)
         assertEquals(2, summary.elapsedDays)
-        assertEquals(1, summary.remainingDays)
+        assertEquals(2, summary.remainingDays) // today (still running) + tomorrow
         assertEquals(3L, summary.totalBlocks)
         assertEquals(3, summary.days.size)
         assertEquals(2L * b192, summary.days[0].totalBytes)
@@ -104,6 +104,20 @@ class SummaryBuilderTest {
         val after = cycle(d(2026, 12, 15), d(2026, 12, 15))
         assertEquals(PeriodPhase.PAST, after.phase)
         assertEquals(0, after.remainingDays)
+    }
+
+    @Test
+    fun syncedTodayCountsTodayAmongRemainingDays() {
+        // Synced on 15 Dec: 460 GB left.
+        fun at(end: LocalDate) = SummaryBuilder.buildPeriodSummaryFromMap(
+            end.minusMonths(1).plusDays(1), end, 600.0,
+            mapOf(d(2026, 11, 28) to DailyUsage(d(2026, 11, 28), 140L * TimDefaults.BYTES_PER_GB, 1L, "", "")),
+            d(2026, 12, 15), d(2026, 12, 15),
+        )
+        assertEquals(1, at(d(2026, 12, 15)).remainingDays)
+        assertEquals(2, at(d(2026, 12, 16)).remainingDays)
+        assertEquals(3, at(d(2026, 12, 17)).remainingDays)
+        assertEquals(230.0, at(d(2026, 12, 16)).dailyAllowanceRemainingGb(), 1e-6)
     }
 
     @Test
