@@ -3,7 +3,6 @@
 
 Invoked automatically by `./scripts/dev` (`typecheck`, `test`, `verify`, `check`)
 to catch high-frequency project regressions early. Set `SKIP_INVARIANT_CHECK=1`
-(or `SKIP_WIDGET_PARITY=1` for intentional app-only PeriodSummary/gauge edits)
 to bypass if a change is deliberately an exception.
 
 Pass `--all` to scan every Kotlin file in the repository (useful for self-tests).
@@ -177,8 +176,17 @@ def extract_functions_with_lines(src: str) -> list[tuple[str, int, int, str]]:
                 pdepth -= 1
             i += 1
         while i < n and src[i] not in "{=":
+            if src[i] == "}":
+                break
+            if src[i] == "\n":
+                nxt_line = src[i + 1 :].lstrip(" \t")
+                if re.match(
+                    r"(?:(?:public|private|internal|protected|override|open|abstract|suspend|inline|operator|infix|tailrec|external|actual|expect)\s+)*(?:fun|val|var|class|interface|object|enum|sealed|data|typealias|@)\b",
+                    nxt_line,
+                ):
+                    break
             i += 1
-        if i >= n:
+        if i >= n or src[i] not in "{=":
             continue
         if src[i] == "=":
             nl = src.find("\n", i)
@@ -224,14 +232,16 @@ def has_unrethrown_cancellation(body: str, fn_start_line: int, mod_lines: set[in
             continue
         catch_block = body[brace_idx:end_idx]
 
-        # 1. Explicit preceding catch (...: CancellationException) on the same try block
+        # 1. Explicit preceding catch (...: CancellationException) on the same try block that rethrows
         prefix = body[: m.start()]
         ce_matches = list(re.finditer(r"\bcatch\s*\([^)]*:\s*CancellationException\b[^)]*\)\s*\{", prefix))
         if ce_matches:
             last_ce = ce_matches[-1]
-            ce_end = extract_brace_block(prefix, last_ce.end() - 1)
+            ce_start = last_ce.end() - 1
+            ce_end = extract_brace_block(prefix, ce_start)
+            ce_block = prefix[ce_start:ce_end]
             between = prefix[ce_end:]
-            if "try" not in between:
+            if "try" not in between and re.search(r"\bthrow\b", ce_block):
                 continue
 
         # 2. Explicit `if (e is CancellationException) { ... throw ... }` inside catch_block
@@ -267,13 +277,45 @@ def has_unrethrown_cancellation(body: str, fn_start_line: int, mod_lines: set[in
 
 
 def strip_kotlin_comments(src: str) -> str:
-    """Remove // and /* */ comments while preserving line structure."""
+    """Remove // and /* */ comments while preserving string/char literals and line structure."""
     out = []
     n = len(src)
     i = 0
     while i < n:
         ch = src[i]
         nxt = src[i + 1] if i + 1 < n else ""
+        if ch == '"' and src[i : i + 3] == '"""':
+            end_raw = src.find('"""', i + 3)
+            end_pos = n if end_raw == -1 else end_raw + 3
+            out.append(src[i:end_pos])
+            i = end_pos
+            continue
+        if ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(src[start:i])
+            continue
+        if ch == "'":
+            start = i
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                elif src[i] == "'":
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(src[start:i])
+            continue
         if ch == "/" and nxt == "/":
             nl = src.find("\n", i + 2)
             i = n if nl == -1 else nl
@@ -387,7 +429,7 @@ def main() -> int:
                     errors.append(f"[flatjson] {rel}: use core/FlatJson.kt instead of kotlinx.serialization/@Serializable.")
 
     # 4. App <-> Widget parity when PeriodSummary (Models.kt) + ui/ or gauge warn threshold (NeuComponents.kt) change without widget/
-    if not scan_all and not widget_touched and os.environ.get("SKIP_WIDGET_PARITY") != "1":
+    if not scan_all and not widget_touched:
         period_summary_changed = False
         if models_rel in changed and ui_touched and (ROOT / models_rel).is_file():
             msrc = (ROOT / models_rel).read_text(encoding="utf-8")
@@ -416,7 +458,7 @@ def main() -> int:
                 added = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
                 if not diff and (ROOT / rel).is_file():
                     added = (ROOT / rel).read_text(encoding="utf-8")
-                if re.search(r"\b(LocalDate|LocalDateTime|Instant|ZonedDateTime)\.now\s*\(", added):
+                if re.search(r"\b(LocalDate|LocalDateTime|Instant|ZonedDateTime)\.now\s*\(", strip_kotlin_comments(added)):
                     errors.append(
                         f"[test-clock] {rel}: newly added test code calls .now() — pass an explicit fixed LocalDate/LocalDateTime for deterministic tests."
                     )

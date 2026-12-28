@@ -75,8 +75,9 @@ data class PeriodSummary(
     val elapsedDays: Int,
     val totalDays: Int,
     /**
-     * Days left after [dataThrough] (after yesterday when nothing in the period was
-     * downloaded yet); at least 1 while the period is running.
+     * Days left after [dataThrough], today included since it is still running
+     * (from today when nothing in the period was downloaded yet); at least 1 while
+     * the period is running.
      */
     val remainingDays: Int,
     val peakDay: DailyUsage?,

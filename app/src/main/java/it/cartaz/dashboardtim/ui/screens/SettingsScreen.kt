@@ -36,7 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,29 +76,30 @@ fun SettingsScreen(
     BackHandler(onBack = onClose)
 
     val context = LocalContext.current
-    var limitText by remember(state.settings) {
+    var limitText by rememberSaveable(state.settings) {
         mutableStateOf(formatLimitInput(state.settings.monthlyLimitGb))
     }
-    var renewalText by remember(state.settings) {
+    var renewalText by rememberSaveable(state.settings) {
         mutableStateOf(state.settings.renewalDay.toString())
     }
-    var autoDetectRenewal by remember(state.settings) {
+    var autoDetectRenewal by rememberSaveable(state.settings) {
         mutableStateOf(state.settings.autoDetectRenewalDay)
     }
-    var syncHistory by remember(state.settings) {
+    var syncHistory by rememberSaveable(state.settings) {
         mutableStateOf(state.settings.syncHistoryMonths)
     }
-    var activeMsisdn by remember(state.settings, state.msisdn) {
+    var activeMsisdn by rememberSaveable(state.settings, state.msisdn) {
         mutableStateOf(state.msisdn.ifEmpty { state.settings.activeMsisdn })
     }
-    var autoSyncHours by remember(state.settings) {
+    var autoSyncHours by rememberSaveable(state.settings) {
         mutableIntStateOf(state.settings.autoSyncIntervalHours)
     }
-    var confirmClear by remember { mutableStateOf(false) }
+    var confirmClear by rememberSaveable { mutableStateOf(false) }
 
     fun submitSave() {
         val parsedLimit = limitText.trim().replace(',', '.').toDoubleOrNull()
         if (parsedLimit == null ||
+            !parsedLimit.isFinite() ||
             parsedLimit < TimDefaults.MIN_MONTHLY_LIMIT_GB ||
             parsedLimit > TimDefaults.MAX_MONTHLY_LIMIT_GB
         ) {

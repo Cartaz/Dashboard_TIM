@@ -17,11 +17,10 @@ class WidgetRenderCacheKeyTest {
     }
 
     @Test
-    fun legacyNeedsLargeMatchesBuildLegacyBreakpointIncluding210To228Dp() {
-        assertTrue(MonthlyUsageWidgetProvider.legacyNeedsLarge(210, 200))
-        assertTrue(MonthlyUsageWidgetProvider.legacyNeedsLarge(220, 200))
-        assertTrue(MonthlyUsageWidgetProvider.legacyNeedsLarge(250, 220))
-        assertFalse(MonthlyUsageWidgetProvider.legacyNeedsLarge(209, 200))
-        assertFalse(MonthlyUsageWidgetProvider.legacyNeedsLarge(250, 199))
+    fun fitsLargeSizeMatchesAospBreakpoint() {
+        assertTrue(MonthlyUsageWidgetProvider.fitsLargeSize(229f, 199f))
+        assertTrue(MonthlyUsageWidgetProvider.fitsLargeSize(250f, 220f))
+        assertFalse(MonthlyUsageWidgetProvider.fitsLargeSize(228f, 200f))
+        assertFalse(MonthlyUsageWidgetProvider.fitsLargeSize(230f, 198f))
     }
 }

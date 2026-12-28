@@ -18,6 +18,9 @@ import it.cartaz.dashboardtim.data.SyncService
 import it.cartaz.dashboardtim.data.TimOAuth
 import it.cartaz.dashboardtim.widget.MonthlyUsageWidgetProvider
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
 class SyncWorker(
@@ -25,40 +28,39 @@ class SyncWorker(
     workerParams: WorkerParameters,
 ) : CoroutineWorker(appContext, workerParams) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val app = applicationContext as DashboardTimApplication
         val storage = app.storage
         val sessionStore = app.sessionStore
         val settingsStore = app.settingsStore
         val widgetStatus = app.widgetStatusStore
 
-        // Check login state before touching KeyStore/SQLite/WebView.
-        if (widgetStatus.needsLogin || !sessionStore.hasSavedSessionFile()) {
-            if (!widgetStatus.needsLogin || widgetStatus.isSyncing || widgetStatus.lastError.isNotEmpty()) {
+        try {
+            // Check login state before touching KeyStore/SQLite/WebView.
+            if (widgetStatus.needsLogin || !sessionStore.hasSavedSessionFile()) {
+                if (!widgetStatus.needsLogin || widgetStatus.isSyncing || widgetStatus.lastError.isNotEmpty()) {
+                    widgetStatus.markNeedsLogin()
+                    MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
+                }
+                SyncScheduler.cancelPeriodicSync(applicationContext)
+                return@withContext Result.success()
+            }
+            val session = sessionStore.loadSession()
+            if (!session.hasToken() && !session.hasRefreshToken(TimOAuth.nowEpochSec())) {
                 widgetStatus.markNeedsLogin()
-                MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+                MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
+                SyncScheduler.cancelPeriodicSync(applicationContext)
+                return@withContext Result.success()
             }
-            SyncScheduler.cancelPeriodicSync(applicationContext)
-            return Result.success()
-        }
-        val session = sessionStore.loadSession()
-        if (!session.hasToken() && !session.hasRefreshToken(TimOAuth.nowEpochSec())) {
-            widgetStatus.markNeedsLogin()
-            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
-            SyncScheduler.cancelPeriodicSync(applicationContext)
-            return Result.success()
-        }
 
-        val settings = settingsStore.load()
-        val msisdn = settings.activeMsisdn.ifEmpty {
-            session.msisdn.ifEmpty {
-                storage.listSimLines().firstOrNull()?.msisdn.orEmpty()
+            val settings = settingsStore.load()
+            val msisdn = settings.activeMsisdn.ifEmpty {
+                session.msisdn.ifEmpty {
+                    storage.listSimLines().firstOrNull()?.msisdn.orEmpty()
+                }
             }
-        }
 
-        val isManualRefresh = inputData.getBoolean(SyncScheduler.KEY_MANUAL_REFRESH, false)
-
-        return try {
+            val isManualRefresh = inputData.getBoolean(SyncScheduler.KEY_MANUAL_REFRESH, false)
             val request = SyncRequest(
                 msisdn = msisdn,
                 fullHistory = settings.syncHistoryMonths,
@@ -66,45 +68,60 @@ class SyncWorker(
             )
             when (val outcome = SyncService.runAutoSync(applicationContext, storage, sessionStore, request)) {
                 is SyncOutcome.Success -> {
-                    // Reload: the user may have changed settings while this sync was running.
-                    val latest = settingsStore.load()
-                    val updated = SyncService.applySyncToSettings(latest, msisdn, outcome.result)
-                    if (updated != latest) {
-                        runCatching { settingsStore.save(updated) }
+                    withContext(NonCancellable) {
+                        // Reload: the user may have changed settings while this sync was running.
+                        val latest = settingsStore.load()
+                        val updated = SyncService.applySyncToSettings(latest, msisdn, outcome.result)
+                        if (updated != latest) {
+                            try {
+                                settingsStore.save(updated)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                            }
+                        }
+                        if (sessionStore.loadSession().hasToken()) {
+                            widgetStatus.markSyncSuccess()
+                        } else {
+                            widgetStatus.markNeedsLogin() // disconnected while this sync was running
+                            SyncScheduler.cancelPeriodicSync(applicationContext)
+                        }
+                        MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
                     }
-                    if (sessionStore.loadSession().hasToken()) {
-                        widgetStatus.markSyncSuccess()
-                    } else {
-                        widgetStatus.markNeedsLogin() // disconnected while this sync was running
-                        SyncScheduler.cancelPeriodicSync(applicationContext)
-                    }
-                    MonthlyUsageWidgetProvider.refreshAll(applicationContext)
                     Result.success()
                 }
 
                 is SyncOutcome.NeedsInteractiveLogin -> {
-                    widgetStatus.markNeedsLogin()
-                    MonthlyUsageWidgetProvider.refreshAll(applicationContext)
-                    SyncScheduler.cancelPeriodicSync(applicationContext)
+                    withContext(NonCancellable) {
+                        widgetStatus.markNeedsLogin()
+                        SyncScheduler.cancelPeriodicSync(applicationContext)
+                        MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
+                    }
                     Result.success()
                 }
 
                 is SyncOutcome.Failure -> {
-                    widgetStatus.markSyncError(outcome.error.message)
-                    MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+                    withContext(NonCancellable) {
+                        widgetStatus.markSyncError(outcome.error.message)
+                        MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
+                    }
                     retryOrFail()
                 }
             }
         } catch (e: CancellationException) {
-            // Stopped by WorkManager (constraints lost, work replaced): not a sync error.
-            if (widgetStatus.isSyncing) {
-                widgetStatus.isSyncing = false
-                MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            // Stopped by WorkManager (constraints lost, work replaced): only clear if no other sync is active.
+            withContext(Dispatchers.IO + NonCancellable) {
+                if (widgetStatus.isSyncing && !SyncService.isSyncInProgress()) {
+                    widgetStatus.isSyncing = false
+                    MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
+                }
             }
             throw e
         } catch (e: Exception) {
-            widgetStatus.markSyncError(e.message ?: "Errore sincronizzazione.")
-            MonthlyUsageWidgetProvider.refreshAll(applicationContext)
+            withContext(Dispatchers.IO + NonCancellable) {
+                widgetStatus.markSyncError(e.message ?: "Errore sincronizzazione.")
+                MonthlyUsageWidgetProvider.refreshAllBlocking(applicationContext, force = false)
+            }
             retryOrFail()
         }
     }

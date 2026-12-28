@@ -1,8 +1,5 @@
 package it.cartaz.dashboardtim.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -46,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,7 +65,6 @@ import it.cartaz.dashboardtim.core.PresetMode
 import it.cartaz.dashboardtim.core.SortMode
 import it.cartaz.dashboardtim.core.VolumeParser
 import it.cartaz.dashboardtim.ui.DashboardUiState
-import it.cartaz.dashboardtim.ui.ToastBanner
 import it.cartaz.dashboardtim.ui.components.DailyBarChartCanvas
 import it.cartaz.dashboardtim.ui.components.DashboardLogoMark
 import it.cartaz.dashboardtim.ui.components.NeuChip
@@ -89,7 +86,7 @@ fun DashboardScreen(
     onStepCycle: (Int) -> Unit,
     onOpenCustomRange: () -> Unit,
     onDismissCustomRange: () -> Unit,
-    onApplyCustomRange: (String, String) -> Unit,
+    onApplyCustomRange: (String, String) -> String?,
     onSync: () -> Unit,
     onCancelSync: () -> Unit,
     onExportCsv: () -> Unit,
@@ -98,11 +95,13 @@ fun DashboardScreen(
     onSetSortMode: (SortMode) -> Unit,
     onToggleHideZero: () -> Unit,
     onSelectDay: (String) -> Unit,
-    onDismissToast: (Long) -> Unit,
 ) {
     var pulledToRefresh by remember { mutableStateOf(false) }
-    LaunchedEffect(state.syncing) {
-        if (!state.syncing) pulledToRefresh = false
+    LaunchedEffect(pulledToRefresh, state.syncing) {
+        if (pulledToRefresh && !state.syncing) {
+            delay(200L)
+            if (!state.syncing) pulledToRefresh = false
+        }
     }
     val isStale = state.isStale()
 
@@ -244,30 +243,6 @@ fun DashboardScreen(
                 onDismiss = onDismissCustomRange,
                 onApply = onApplyCustomRange,
             )
-        }
-
-        // Toast Banner
-        val toast = state.toast
-        LaunchedEffect(toast?.id) {
-            if (toast != null) {
-                delay(4200L)
-                onDismissToast(toast.id)
-            }
-        }
-        AnimatedVisibility(
-            visible = toast != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-        ) {
-            if (toast != null) {
-                ToastCard(
-                    toast = toast,
-                    onDismiss = { onDismissToast(toast.id) },
-                )
-            }
         }
     }
 }
@@ -1015,10 +990,11 @@ private fun CustomRangeDialog(
     initialStart: String,
     initialEnd: String,
     onDismiss: () -> Unit,
-    onApply: (String, String) -> Unit,
+    onApply: (String, String) -> String?,
 ) {
-    var fromText by remember { mutableStateOf(initialStart) }
-    var toText by remember { mutableStateOf(initialEnd) }
+    var fromText by rememberSaveable(initialStart) { mutableStateOf(initialStart) }
+    var toText by rememberSaveable(initialEnd) { mutableStateOf(initialEnd) }
+    var errorMessage by rememberSaveable(initialStart, initialEnd) { mutableStateOf<String?>(null) }
 
     val fieldColors = neuTextFieldColors()
 
@@ -1041,24 +1017,39 @@ private fun CustomRangeDialog(
                 )
                 OutlinedTextField(
                     value = fromText,
-                    onValueChange = { fromText = it },
+                    onValueChange = {
+                        fromText = it
+                        errorMessage = null
+                    },
                     label = { Text("Dal", color = TimPalette.TextSecondary) },
                     singleLine = true,
+                    isError = errorMessage != null,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = toText,
-                    onValueChange = { toText = it },
+                    onValueChange = {
+                        toText = it
+                        errorMessage = null
+                    },
                     label = { Text("Al", color = TimPalette.TextSecondary) },
                     singleLine = true,
+                    isError = errorMessage != null,
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                errorMessage?.let { err ->
+                    Text(
+                        text = err,
+                        color = TimPalette.Danger,
+                        fontSize = 12.sp,
+                    )
+                }
             }
         },
         confirmButton = {
-            TextButton(onClick = { onApply(fromText, toText) }) {
+            TextButton(onClick = { errorMessage = onApply(fromText, toText) }) {
                 Text("Applica", color = TimPalette.Accent, fontWeight = FontWeight.Bold)
             }
         },
@@ -1068,46 +1059,4 @@ private fun CustomRangeDialog(
             }
         },
     )
-}
-
-@Composable
-private fun ToastCard(
-    toast: ToastBanner,
-    onDismiss: () -> Unit,
-) {
-    NeuRaisedCard(
-        radius = 16.dp,
-        accentRim = !toast.isError,
-        contentPadding = PaddingValues(14.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onDismiss),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(if (toast.isError) TimPalette.Danger else TimPalette.Accent),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = toast.title,
-                    color = TimPalette.TextPrimary,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = toast.message,
-                    color = TimPalette.TextSecondary,
-                    fontSize = 12.sp,
-                )
-            }
-        }
-    }
 }

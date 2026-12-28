@@ -143,11 +143,11 @@ class TimStreamParserTest {
     }
 
     @Test
-    fun streamCrosses4KbBufferBoundaryWithEscapesAndUtf8() {
+    fun streamCrosses16KbBufferBoundaryWithEscapesAndUtf8() {
         val prefix = """{"status":"OK","totalPages":1,"pad":""""
         val mid = """","movements":[{"reqCategory":"DATI","movementsDetails":[{"dateTime":"2026-11-28T10:00:00","volume":"192.00 MB","desc":""""
-        // Position the target description so escapes and 2/3/4-byte UTF-8 straddle byte 4096.
-        val padLen = (4090 - (prefix.length + mid.length)).coerceAtLeast(1)
+        // Position the target description so escapes and 2/3/4-byte UTF-8 straddle the 16 KB buffer boundary.
+        val padLen = (16_378 - (prefix.length + mid.length)).coerceAtLeast(1)
         val expectedDesc = "xx_\\u00e0_é_€_📱_fine"
         val json = buildString {
             append(prefix)
@@ -157,7 +157,7 @@ class TimStreamParserTest {
             append("""","amount":0}]}]}""")
         }
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
-        assertEquals(true, bytes.size > 4096)
+        assertEquals(true, bytes.size > 16_384)
 
         val acc = MovementAccumulator()
         val meta = TimStreamParser.parseDatiPageInto(ByteArrayInputStream(bytes), "3330000000", "PROF16", acc)
@@ -165,6 +165,58 @@ class TimStreamParserTest {
         assertEquals(1, acc.movements.size)
         assertEquals("xx_à_é_€_📱_fine", acc.movements[0].description)
         assertEquals(192L * 1024L * 1024L, acc.movements[0].volumeBytes)
+    }
+
+    @Test
+    fun streamSkipsMissingNullAndBlankVolumeWhileAcceptingZeroBytes() {
+        val page = """{
+            "status":"OK",
+            "totalPages":1,
+            "movements":[{
+                "reqCategory":"DATI",
+                "movementsDetails":[
+                    {"dateTime":"2026-11-28T10:00:00","desc":"missing volume","amount":0},
+                    {"dateTime":"2026-11-28T10:01:00","volume":null,"desc":"null volume","amount":0},
+                    {"dateTime":"2026-11-28T10:02:00","volume":"   ","desc":"blank volume","amount":0},
+                    {"dateTime":"2026-11-28T10:03:00","volume":"0 B","desc":"explicit zero","amount":0}
+                ]
+            }]
+        }"""
+        val acc = MovementAccumulator()
+        val meta = TimStreamParser.parseDatiPageInto(stream(page), "3330000000", "PROF16", acc)
+        assertEquals(4, meta.rawDetailCount)
+        assertEquals(1, acc.movements.size)
+        assertEquals(3, acc.skipped)
+        assertEquals(0L, acc.movements[0].volumeBytes)
+        assertEquals("explicit zero", acc.movements[0].description)
+    }
+
+    @Test
+    fun streamReplacesMalformedUtf8SafelyAndRejectsOversizedStringToken() {
+        val prefix = """{"status":"OK","sim":[{"fullMsisdn":"3330000000","stato":"""".toByteArray(StandardCharsets.UTF_8)
+        val suffix = """"}]}""".toByteArray(StandardCharsets.UTF_8)
+
+        // Truncated 2-byte UTF-8 sequence (0xC3 followed by ASCII '"') must not swallow the closing quote
+        val badCont = prefix + byteArrayOf(0xC3.toByte()) + suffix
+        val linesCont = TimStreamParser.parseSimLines(ByteArrayInputStream(badCont))
+        assertEquals(1, linesCont.size)
+        assertEquals("\uFFFD", linesCont[0].status)
+
+        // Invalid UTF-8 lead byte (0xFF) replaced cleanly with U+FFFD
+        val badLead = prefix + byteArrayOf(0xFF.toByte()) + suffix
+        val linesLead = TimStreamParser.parseSimLines(ByteArrayInputStream(badLead))
+        assertEquals(1, linesLead.size)
+        assertEquals("\uFFFD", linesLead[0].status)
+
+        // Oversized string token exceeding MAX_TOKEN_CHARS (1_048_576)
+        val oversized = buildString(1_050_000) {
+            append("""{"status":"OK","sim":[{"fullMsisdn":"3330000000","stato":"""")
+            repeat(1_048_600) { append('x') }
+            append(""""}]}""")
+        }
+        assertThrows(DashboardError.Api::class.java) {
+            TimStreamParser.parseSimLines(stream(oversized))
+        }
     }
 
     @Test

@@ -89,12 +89,13 @@ class TimApiClient(
     }
 
     private suspend fun <T> getStreamed(
-        path: String,
+        pathSegments: List<String>,
         params: List<Pair<String, String>>? = null,
         client: OkHttpClient = http,
         parser: (InputStream) -> T,
     ): T {
-        val urlBuilder = "$baseUrl$path".toHttpUrl().newBuilder()
+        val urlBuilder = baseUrl.toHttpUrl().newBuilder()
+        pathSegments.forEach { urlBuilder.addPathSegment(it) }
         params?.forEach { (k, v) -> urlBuilder.addQueryParameter(k, v) }
 
         val request = Request.Builder()
@@ -130,7 +131,7 @@ class TimApiClient(
                         }
                         if (statusCode >= 400) {
                             // The path contains the phone number: only its last segment is safe to show and log.
-                            val endpoint = path.substringAfterLast('/')
+                            val endpoint = pathSegments.lastOrNull().orEmpty()
                             if (cont.isActive) {
                                 cont.resumeWithException(
                                     DashboardError.Api("Risposta HTTP $statusCode da MyTIM ($endpoint)."),
@@ -173,11 +174,11 @@ class TimApiClient(
     }
 
     suspend fun getSimLines(): List<SimLine> =
-        getStreamed("/api/v6/consistenze", null, parser = TimStreamParser::parseSimLines)
+        getStreamed(listOf("api", "v6", "consistenze"), null, parser = TimStreamParser::parseSimLines)
 
     suspend fun getAggregateDatiInfo(msisdn: String, prof: String): AggrDatiInfo? {
         val params = balanceMovementParams(prof = prof, pageWidth = "5")
-        return getStreamed("/api/balanceMovements/$msisdn/AGGR", params, parser = TimStreamParser::parseAggrDatiInfo)
+        return getStreamed(listOf("api", "balanceMovements", msisdn, "AGGR"), params, parser = TimStreamParser::parseAggrDatiInfo)
     }
 
     /**
@@ -214,7 +215,11 @@ class TimApiClient(
                 cdrKey = lastCdrKey,
                 pageNumber = pageNumber,
             )
-            val page = getStreamed("/api/balanceMovements/$msisdn/DATI", params, client = streamingHttp) { stream ->
+            val page = getStreamed(
+                listOf("api", "balanceMovements", msisdn, "DATI"),
+                params,
+                client = streamingHttp,
+            ) { stream ->
                 TimStreamParser.parseDatiPageInto(stream, msisdn, prof, accumulator)
             }
 
@@ -254,7 +259,7 @@ class TimApiClient(
 
     suspend fun getRenewals(msisdn: String, prof: String): List<RenewalEvent> {
         val params = balanceMovementParams(prof = prof, pageWidth = "20", totalEvents = "20")
-        return getStreamed("/api/balanceMovements/$msisdn/ATTRINN", params) { stream ->
+        return getStreamed(listOf("api", "balanceMovements", msisdn, "ATTRINN"), params) { stream ->
             TimStreamParser.parseRenewals(msisdn, stream)
         }
     }
