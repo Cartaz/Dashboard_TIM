@@ -816,4 +816,41 @@ class SyncServiceTest {
             runHandlers.remove(runKey)
         }
     }
+
+    @Test
+    fun apiClientEncodesMsisdnPathSegmentSafely() = runTest {
+        val runKey = "r${runCounter.incrementAndGet()}"
+        var capturedEncodedPath: String? = null
+        var capturedQueryKeys: Set<String> = emptySet()
+        runHandlers[runKey] = { req, path ->
+            capturedEncodedPath = path
+            capturedQueryKeys = req.requestUrl?.queryParameterNames.orEmpty()
+            MockResponse().setResponseCode(200).setBody(empty())
+        }
+        try {
+            val client = TimApiClient(
+                authToken = "tok",
+                baseUrl = sharedServer.url("/$runKey").toString(),
+                timeoutSeconds = 5,
+            )
+            client.getAggregateDatiInfo("333/../../evil?injected=1", "PROF16")
+            assertEquals("/api/balanceMovements/333%2F..%2F..%2Fevil%3Finjected=1/AGGR", capturedEncodedPath)
+            assertFalse(capturedQueryKeys.contains("injected"))
+        } finally {
+            runHandlers.remove(runKey)
+        }
+    }
+
+    @Test
+    fun sessionUpdateIfPresentDoesNotResurrectClearedSession() {
+        val store = InMemorySession()
+        assertFalse(store.updateIfPresent { it.copy(authToken = "resurrected") })
+        assertFalse(store.loadSession().hasToken())
+        assertEquals(0, store.saveCount.get())
+
+        store.saveSession(SavedSession(authToken = "active", msisdn = line))
+        assertTrue(store.updateIfPresent { it.copy(authToken = "rotated") })
+        assertEquals("rotated", store.loadSession().authToken)
+        assertEquals(2, store.saveCount.get())
+    }
 }

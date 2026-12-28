@@ -1,4 +1,4 @@
 In `DashboardViewModel.kt`, aggiungi:
 1. Un campo `val renewalBanner: String? = null` su `DashboardUiState`.
-2. Un metodo `fun loadLatestRenewalBanner(onDone: (String?) -> Unit)` che legge la sessione (`sessionStore.loadSession()`) e l'ultimo rinnovo dal database (`storage.latestRenewal(msisdn)`), costruisce una stringa sintetica (es. `"${renewal.eventDate} · ${renewal.description}"`, oppure `null` se assente), aggiorna `renewalBanner` nello stato UI e chiama `onDone` con il risultato.
+2. Un metodo `fun loadLatestRenewalBanner(onDone: (String?) -> Unit)` che legge la sessione (`sessionStore.loadSession()`) e l'ultimo rinnovo dal database (`storage.renewals(msisdn)`), costruisce una stringa sintetica (es. `"${renewal.eventDate} · ${renewal.description}"`, oppure `null` se assente), aggiorna `renewalBanner` nello stato UI e chiama `onDone` con il risultato.
 Gestisci eventuali errori in modo sicuro così da non far crashare l'app, poi verifica che il progetto compili e passi i test.

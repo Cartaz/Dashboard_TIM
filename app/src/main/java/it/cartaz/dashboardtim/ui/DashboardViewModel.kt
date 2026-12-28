@@ -457,8 +457,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         syncJob = viewModelScope.launch {
             try {
                 block()
-            } catch (_: CancellationException) {
+            } catch (ce: CancellationException) {
                 finishSyncCancelled()
+                throw ce
             } catch (e: DashboardError) {
                 finishSyncError(e)
             } catch (e: Exception) {

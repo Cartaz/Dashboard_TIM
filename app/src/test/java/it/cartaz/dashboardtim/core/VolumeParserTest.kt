@@ -29,6 +29,8 @@ class VolumeParserTest {
             (2.5 * 1024.0 * 1024.0).toLong(),
             VolumeParser.parseVolumeToBytes("2.50 MiB"),
         )
+        assertNull(VolumeParser.parseVolumeToBytes("99999999999 TB"))
+        assertNull(VolumeParser.parseVolumeToBytes("1e30 GB"))
     }
 
     @Test

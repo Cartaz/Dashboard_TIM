@@ -30,6 +30,9 @@ class TimWebAuthTest {
     @Test
     fun trafficAndLoginUrlClassification() {
         assertTrue(TimWebAuth.isLoggedInTrafficUrl("https://mytim.tim.it/area-personale/traffico"))
+        assertFalse(TimWebAuth.isLoggedInTrafficUrl("http://mytim.tim.it/area-personale/traffico"))
+        assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://evil.example/?mytim.tim.it"))
+        assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://mytim.tim.it.evil.example/area-personale"))
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://mytim.tim.it/login-token.html?code=123"))
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://api.tim.it/auth/oauth/v2/authorize/login?client_id=1"))
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://example.com/home"))
@@ -37,6 +40,10 @@ class TimWebAuthTest {
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("   "))
 
         assertTrue(TimWebAuth.isLoginRedirectUrl("https://api.tim.it/auth/oauth/v2/authorize/login?client_id=1"))
+        assertTrue(TimWebAuth.isLoginRedirectUrl("https://mytim.tim.it/auth/oauth/v2/authorize/login"))
+        assertFalse(TimWebAuth.isLoginRedirectUrl("http://api.tim.it/auth/oauth/v2/authorize/login"))
+        assertFalse(TimWebAuth.isLoginRedirectUrl("https://evil.example/auth/oauth/v2/authorize/login"))
+        assertFalse(TimWebAuth.isLoginRedirectUrl("https://tim.it.evil.example/authorize/login"))
         assertFalse(TimWebAuth.isLoginRedirectUrl("https://mytim.tim.it/area-personale"))
         assertFalse(TimWebAuth.isLoginRedirectUrl(null))
     }
