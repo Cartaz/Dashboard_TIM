@@ -54,7 +54,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         }
     }
 
-    internal data class ChartRenderKey(
+    private data class ChartRenderKey(
         val widthPx: Int,
         val heightPx: Int,
         val dailyBudgetGb: Double,
@@ -213,6 +213,35 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        private fun widgetIds(
+            context: Context,
+            manager: AppWidgetManager = AppWidgetManager.getInstance(context),
+        ): IntArray = manager.getAppWidgetIds(
+            ComponentName(context, MonthlyUsageWidgetProvider::class.java),
+        )
+
+        private fun midnightPendingIntent(context: Context, flags: Int): PendingIntent? {
+            val intent = Intent(context, MonthlyUsageWidgetProvider::class.java)
+                .setAction(ACTION_DAY_CHANGED)
+            return PendingIntent.getBroadcast(context, 202, intent, flags)
+        }
+
+        private fun resetAllStateAndCancelAlarmLocked(appContext: Context) {
+            lastSnapshot = null
+            scheduledMidnightEpochMs = 0L
+            widgetsWithLarge.clear()
+            clearBitmapCachesLocked()
+            val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+            val pending = midnightPendingIntent(
+                appContext,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (pending != null) {
+                alarms?.cancel(pending)
+                pending.cancel()
+            }
+        }
+
         /**
          * Re-arms the midnight alarm if cleared by a Force Stop, without querying SQLite or
          * rendering bitmaps when the PendingIntent is already present.
@@ -220,20 +249,12 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         fun ensureMidnightAlarmIfMissing(context: Context) {
             val appContext = context.applicationContext
             synchronized(REFRESH_LOCK) {
-                val intent = Intent(appContext, MonthlyUsageWidgetProvider::class.java)
-                    .setAction(ACTION_DAY_CHANGED)
-                val existing = PendingIntent.getBroadcast(
+                val existing = midnightPendingIntent(
                     appContext,
-                    202,
-                    intent,
                     PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
                 )
                 if (existing != null) return
-                val manager = AppWidgetManager.getInstance(appContext)
-                val ids = manager.getAppWidgetIds(
-                    ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
-                )
-                if (ids.isNotEmpty()) {
+                if (widgetIds(appContext).isNotEmpty()) {
                     scheduleMidnightRefresh(appContext, forceReschedule = true)
                 }
             }
@@ -265,9 +286,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 val includeLarge = anyWidgetNeedsLarge(optionsById.values)
                 val snapshot = WidgetSnapshot.load(appContext, includeChart = includeLarge)
                 pushViewsToWidgets(appContext, manager, targetIds, snapshot, includeLarge = includeLarge, optionsById = optionsById)
-                val allIds = manager.getAppWidgetIds(
-                    ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
-                )
+                val allIds = widgetIds(appContext, manager)
                 if (allIds.isNotEmpty() && allIds.all { it in targetIds }) {
                     if (!includeLarge) {
                         cachedChartKey = null
@@ -313,28 +332,8 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
 
         private fun cancelMidnightRefreshIfNoWidgets(appContext: Context) {
             synchronized(REFRESH_LOCK) {
-                val manager = AppWidgetManager.getInstance(appContext)
-                val ids = manager.getAppWidgetIds(
-                    ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
-                )
-                if (ids.isNotEmpty()) return
-                lastSnapshot = null
-                scheduledMidnightEpochMs = 0L
-                widgetsWithLarge.clear()
-                clearBitmapCachesLocked()
-                val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-                val intent = Intent(appContext, MonthlyUsageWidgetProvider::class.java)
-                    .setAction(ACTION_DAY_CHANGED)
-                val pending = PendingIntent.getBroadcast(
-                    appContext,
-                    202,
-                    intent,
-                    PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
-                )
-                if (pending != null) {
-                    alarms?.cancel(pending)
-                    pending.cancel()
-                }
+                if (widgetIds(appContext).isNotEmpty()) return
+                resetAllStateAndCancelAlarmLocked(appContext)
             }
         }
 
@@ -345,14 +344,9 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             forceIncludeLarge: Boolean = false,
         ) {
             val manager = AppWidgetManager.getInstance(appContext)
-            val ids = manager.getAppWidgetIds(
-                ComponentName(appContext, MonthlyUsageWidgetProvider::class.java),
-            )
+            val ids = widgetIds(appContext, manager)
             if (ids.isEmpty()) {
-                lastSnapshot = null
-                scheduledMidnightEpochMs = 0L
-                widgetsWithLarge.clear()
-                clearBitmapCachesLocked()
+                resetAllStateAndCancelAlarmLocked(appContext)
                 return
             }
             widgetsWithLarge.retainAll(ids.toSet())
@@ -440,25 +434,24 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
          * Matches AOSP `RemoteViews.fitsIn` (`ceil(dim) + 1 >= idealDim`) for the `230x200dp`
          * large breakpoint so 2x2 / 4x2 placements skip the ~522 KB chart bitmap and Binder bytes.
          */
-        internal fun fitsLargeSize(widthDp: Float, heightDp: Float): Boolean =
+        private fun fitsLargeSize(widthDp: Float, heightDp: Float): Boolean =
             ceil(widthDp) + 1f >= 230f && ceil(heightDp) + 1f >= 200f
 
+        @RequiresApi(Build.VERSION_CODES.S)
         private fun optionsNeedLarge(options: Bundle): Boolean {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val sizes: List<SizeF>? = runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        options.getParcelableArrayList(
-                            AppWidgetManager.OPTION_APPWIDGET_SIZES,
-                            SizeF::class.java,
-                        )
-                    } else {
-                        @Suppress("DEPRECATION")
-                        options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
-                    }
-                }.getOrNull()
-                if (!sizes.isNullOrEmpty()) {
-                    return sizes.any { fitsLargeSize(it.width, it.height) }
+            val sizes: List<SizeF>? = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    options.getParcelableArrayList(
+                        AppWidgetManager.OPTION_APPWIDGET_SIZES,
+                        SizeF::class.java,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
                 }
+            }.getOrNull()
+            if (!sizes.isNullOrEmpty()) {
+                return sizes.any { fitsLargeSize(it.width, it.height) }
             }
             val maxW = maxOf(
                 options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0),
@@ -483,13 +476,10 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 .toInstant().toEpochMilli() + 60_000L
             if (!forceReschedule && nextMidnight == scheduledMidnightEpochMs) return
             val alarms = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-            val intent = Intent(context, MonthlyUsageWidgetProvider::class.java).setAction(ACTION_DAY_CHANGED)
-            val pending = PendingIntent.getBroadcast(
+            val pending = midnightPendingIntent(
                 context,
-                202,
-                intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
+            ) ?: return
             alarms.set(AlarmManager.RTC, nextMidnight, pending)
             scheduledMidnightEpochMs = nextMidnight
         }
@@ -647,7 +637,14 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             views: RemoteViews,
             snapshot: WidgetSnapshot,
             gaugeBmp: Bitmap,
+            openIntent: PendingIntent,
+            refreshIntent: PendingIntent,
         ) {
+            views.setOnClickPendingIntent(R.id.widget_root, openIntent)
+            views.setOnClickPendingIntent(
+                R.id.widget_btn_refresh,
+                if (snapshot.needsLogin) openIntent else refreshIntent,
+            )
             views.setImageViewBitmap(R.id.widget_gauge_image, gaugeBmp)
 
             val (eyebrow, value, valueColor) = gaugeHeadline(snapshot)
@@ -680,12 +677,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             refreshIntent: PendingIntent,
         ): RemoteViews {
             val views = RemoteViews(context.packageName, R.layout.widget_monthly_compact)
-            views.setOnClickPendingIntent(R.id.widget_root, openIntent)
-            views.setOnClickPendingIntent(
-                R.id.widget_btn_refresh,
-                if (snapshot.needsLogin) openIntent else refreshIntent,
-            )
-            bindCommonGauge(views, snapshot, gaugeBmp)
+            bindCommonGauge(views, snapshot, gaugeBmp, openIntent, refreshIntent)
 
             val footer = when {
                 snapshot.isSyncing -> "Aggiorno…"
@@ -712,12 +704,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             openIntent: PendingIntent,
             refreshIntent: PendingIntent,
         ) {
-            views.setOnClickPendingIntent(R.id.widget_root, openIntent)
-            views.setOnClickPendingIntent(
-                R.id.widget_btn_refresh,
-                if (snapshot.needsLogin) openIntent else refreshIntent,
-            )
-            bindCommonGauge(views, snapshot, gaugeBmp)
+            bindCommonGauge(views, snapshot, gaugeBmp, openIntent, refreshIntent)
 
             views.setTextViewText(R.id.widget_cycle_label, snapshot.cycleLabel)
 
