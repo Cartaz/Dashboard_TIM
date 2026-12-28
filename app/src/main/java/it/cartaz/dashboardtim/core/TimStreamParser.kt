@@ -377,7 +377,7 @@ object TimStreamParser {
         r.advance() // '{'
         var dtStr = ""
         var volStr = ""
-        var volBytes = 0L
+        var volBytes = -1L
         var descStr = ""
         var amount = 0.0
 
@@ -594,9 +594,9 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
 
     fun internVolumeFromBuf(buf: CharArray, len: Int): String {
         if (len == 0) {
-            lastVolStr = "0 B"
-            lastVolBytes = 0L
-            return "0 B"
+            lastVolStr = ""
+            lastVolBytes = -1L
+            return ""
         }
         if (bufMatchesString(buf, len, lastVolStr)) return lastVolStr
         var slot = hashChars(buf, len) and VOL_TABLE_MASK
@@ -710,11 +710,11 @@ class MovementAccumulator(expectedCapacity: Int = 256) {
             cand
         }
 
-        val normalizedVol = volStr.ifEmpty { "0 B" }
-        if (volumeBytes < 0L) {
+        if (volStr.isEmpty() || volumeBytes < 0L) {
             skipped++
             return
         }
+        val normalizedVol = volStr
 
         val occIdx: Int = if (orderMode != 2) {
             if (movements.isEmpty()) {
@@ -844,6 +844,7 @@ internal class JsonStreamReader(private val input: InputStream) {
         const val KEY_VOLUME = 2
         const val KEY_DESC = 3
         const val KEY_AMOUNT = 4
+        private const val MAX_TOKEN_CHARS = 1_048_576
     }
 
     /**
@@ -1075,8 +1076,12 @@ internal class JsonStreamReader(private val input: InputStream) {
     fun readString(): String = String(charBuf, 0, readStringToBuf())
 
     private fun appendChar(len: Int, ch: Char): Int {
+        if (len >= MAX_TOKEN_CHARS) {
+            throw DashboardError.Api("Risposta MyTIM troppo grande o malformata.")
+        }
         if (len == charBuf.size) {
-            charBuf = charBuf.copyOf(charBuf.size * 2)
+            val nextSize = minOf(charBuf.size * 2, MAX_TOKEN_CHARS)
+            charBuf = charBuf.copyOf(nextSize)
         }
         charBuf[len] = ch
         return len + 1
@@ -1110,26 +1115,40 @@ internal class JsonStreamReader(private val input: InputStream) {
         }
     }
 
+    private fun nextUtf8Cont(): Int {
+        val next = peek()
+        if (next < 0 || (next and 0xC0) != 0x80) return -1
+        return advance()
+    }
+
     private fun appendUtf8Multibyte(startLen: Int, b0: Int): Int {
         var len = startLen
         if ((b0 and 0xE0) == 0xC0) {
-            val b1 = advance()
+            val b1 = nextUtf8Cont()
+            if (b1 < 0) return appendChar(len, '\uFFFD')
             val cp = ((b0 and 0x1F) shl 6) or (b1 and 0x3F)
-            len = appendChar(len, cp.toChar())
+            len = appendChar(len, if (cp >= 0x80) cp.toChar() else '\uFFFD')
         } else if ((b0 and 0xF0) == 0xE0) {
-            val b1 = advance()
-            val b2 = advance()
+            val b1 = nextUtf8Cont()
+            val b2 = if (b1 >= 0) nextUtf8Cont() else -1
+            if (b2 < 0) return appendChar(len, '\uFFFD')
             val cp = ((b0 and 0x0F) shl 12) or ((b1 and 0x3F) shl 6) or (b2 and 0x3F)
-            len = appendChar(len, cp.toChar())
+            val valid = cp >= 0x800 && cp !in 0xD800..0xDFFF
+            len = appendChar(len, if (valid) cp.toChar() else '\uFFFD')
         } else if ((b0 and 0xF8) == 0xF0) {
-            val b1 = advance()
-            val b2 = advance()
-            val b3 = advance()
+            val b1 = nextUtf8Cont()
+            val b2 = if (b1 >= 0) nextUtf8Cont() else -1
+            val b3 = if (b2 >= 0) nextUtf8Cont() else -1
+            if (b3 < 0) return appendChar(len, '\uFFFD')
             val cp = ((b0 and 0x07) shl 18) or ((b1 and 0x3F) shl 12) or
                 ((b2 and 0x3F) shl 6) or (b3 and 0x3F)
-            val adj = cp - 0x10000
-            len = appendChar(len, (0xD800 + (adj ushr 10)).toChar())
-            len = appendChar(len, (0xDC00 + (adj and 0x3FF)).toChar())
+            if (cp !in 0x10000..0x10FFFF) {
+                len = appendChar(len, '\uFFFD')
+            } else {
+                val adj = cp - 0x10000
+                len = appendChar(len, (0xD800 + (adj ushr 10)).toChar())
+                len = appendChar(len, (0xDC00 + (adj and 0x3FF)).toChar())
+            }
         } else {
             len = appendChar(len, '\uFFFD')
         }

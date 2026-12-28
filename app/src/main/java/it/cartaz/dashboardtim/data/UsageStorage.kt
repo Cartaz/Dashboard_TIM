@@ -327,13 +327,13 @@ class UsageStorage(context: Context) : StorageRepository {
         runNonExclusiveWriteTx(db) {
             // Fixed batch sizes (50 + 1) avoid thrashing Android's 25-entry prepared statement cache
             // while cutting VDBE executions & JNI execute() crossings up to 50x on bulk syncs.
-            val chunkStmt = if (totalDirtyRows >= UPSERT_BATCH_SIZE) {
-                db.compileStatement(BATCH_UPSERT_SQL)
-            } else {
-                null
-            }
-            val singleStmt = db.compileStatement(SINGLE_UPSERT_SQL)
+            var chunkStmt: SQLiteStatement? = null
+            var singleStmt: SQLiteStatement? = null
             try {
+                if (totalDirtyRows >= UPSERT_BATCH_SIZE) {
+                    chunkStmt = db.compileStatement(BATCH_UPSERT_SQL)
+                }
+                singleStmt = db.compileStatement(SINGLE_UPSERT_SQL)
                 val flatBuf = if (chunkStmt != null) ArrayList<DataMovement>(UPSERT_BATCH_SIZE) else null
                 for (day in dirtyDays) {
                     if (chunkStmt != null && flatBuf != null) {
@@ -359,7 +359,7 @@ class UsageStorage(context: Context) : StorageRepository {
                 }
             } finally {
                 chunkStmt?.close()
-                singleStmt.close()
+                singleStmt?.close()
             }
 
             db.compileStatement(
@@ -869,6 +869,23 @@ class UsageStorage(context: Context) : StorageRepository {
             SQLiteDatabase.OPEN_READONLY,
         )
         try {
+            val integrity = probe.rawQuery("PRAGMA quick_check", null).use { c ->
+                if (c.moveToFirst()) c.getString(0) else ""
+            }
+            if (!integrity.equals("ok", ignoreCase = true)) {
+                throw DashboardError.Storage("Archivio SQLite corrotto ($integrity).")
+            }
+            val unsafeObjects = probe.rawQuery(
+                "SELECT name FROM sqlite_master WHERE type IN ('trigger', 'view')",
+                null,
+            ).use { c ->
+                buildList { while (c.moveToNext()) add(c.getString(0)) }
+            }
+            if (unsafeObjects.isNotEmpty()) {
+                throw DashboardError.Storage(
+                    "Archivio non valido: contiene trigger o viste non supportati.",
+                )
+            }
             val foundTables = mutableSetOf<String>()
             probe.rawQuery(
                 "SELECT name FROM sqlite_master WHERE type='table'",
@@ -881,24 +898,32 @@ class UsageStorage(context: Context) : StorageRepository {
                     "Il file non è un archivio Dashboard TIM valido (tabella data_movements assente).",
                 )
             }
-            val columns = mutableSetOf<String>()
-            probe.rawQuery("PRAGMA table_info(data_movements)", null).use { c ->
-                val nameIdx = c.getColumnIndexOrThrow("name")
-                while (c.moveToNext()) columns.add(c.getString(nameIdx))
+            fun verifyTableColumns(table: String, required: Set<String>) {
+                val columns = mutableSetOf<String>()
+                probe.rawQuery("PRAGMA table_info($table)", null).use { c ->
+                    val nameIdx = c.getColumnIndexOrThrow("name")
+                    while (c.moveToNext()) columns.add(c.getString(nameIdx))
+                }
+                val missing = required - columns
+                if (missing.isNotEmpty()) {
+                    throw DashboardError.Storage(
+                        "Archivio non compatibile ($table): colonne mancanti (${missing.joinToString()}).",
+                    )
+                }
             }
-            val missing = MOVEMENT_COLUMNS - columns
-            if (missing.isNotEmpty()) {
-                throw DashboardError.Storage(
-                    "Archivio non compatibile: colonne mancanti (${missing.joinToString()}).",
-                )
-            }
+            verifyTableColumns("data_movements", MOVEMENT_COLUMNS)
+            if ("renewals" in foundTables) verifyTableColumns("renewals", RENEWAL_COLUMNS)
+            if ("sim_lines" in foundTables) verifyTableColumns("sim_lines", SIM_LINE_COLUMNS)
+            if ("sync_metadata" in foundTables) verifyTableColumns("sync_metadata", SYNC_META_COLUMNS)
         } finally {
             probe.close()
         }
 
-        // The current archive may hold months MyTIM no longer serves: keep a copy and roll back
-        // to it if the imported file cannot be opened.
-        val backup = backupToDir(BACKUP_PREFIX_IMPORT)
+        // Keep a temporary pre-import snapshot for rollback on failure, then delete it on success
+        // so old backups do not accumulate without a restore UI.
+        val backupDir = File(appContext.filesDir, "backups").apply { mkdirs() }
+        val backup = File(backupDir, "usage-before-import.db")
+        backupTo(backup)
         helper.close()
         val dbFile = appContext.getDatabasePath(DB_NAME)
         dbFile.parentFile?.mkdirs()
@@ -913,31 +938,30 @@ class UsageStorage(context: Context) : StorageRepository {
             createSchema(importedDb)
             rebuildDailyUsageSummaryLocked(importedDb)
             invalidateArchiveMetaExclusiveLocked()
+            runCatching { backup.delete() }
+            cleanupLegacyBackups(backupDir)
         } catch (e: Exception) {
             runCatching { helper.close() }
             File("${dbFile.absolutePath}-wal").delete()
             File("${dbFile.absolutePath}-shm").delete()
-            backup.copyTo(dbFile, overwrite = true)
+            val restoredTmp = File(dbFile.parentFile, "$DB_NAME.restore.tmp")
+            runCatching {
+                backup.copyTo(restoredTmp, overwrite = true)
+                if (!restoredTmp.renameTo(dbFile)) {
+                    backup.copyTo(dbFile, overwrite = true)
+                    restoredTmp.delete()
+                }
+            }
             helper = DbHelper(appContext)
             invalidateArchiveMetaExclusiveLocked()
             throw DashboardError.Storage("Import non riuscito, archivio precedente ripristinato: ${e.message}")
         }
     }
 
-    /**
-     * Writes a timestamped copy of the archive into `files/backups` and keeps only the most
-     * recent [MAX_BACKUPS] copies with the same [prefix].
-     */
-    fun backupToDir(prefix: String): File = withExclusiveDb {
-        val dir = File(appContext.filesDir, "backups").apply { mkdirs() }
-        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
-        val file = File(dir, "$prefix-$stamp.db")
-        backupTo(file)
-        dir.listFiles { f -> f.name.startsWith("$prefix-") && f.name.endsWith(".db") }
-            ?.sortedByDescending { it.name }
-            ?.drop(MAX_BACKUPS)
-            ?.forEach { it.delete() }
-        file
+    private fun cleanupLegacyBackups(backupDir: File) {
+        runCatching {
+            backupDir.listFiles { f -> f.isFile && f.name.endsWith(".db") }?.forEach { it.delete() }
+        }
     }
 
     fun clearAllData() = withExclusiveDb {
@@ -953,18 +977,19 @@ class UsageStorage(context: Context) : StorageRepository {
         } finally {
             db.endTransaction()
         }
+        cleanupLegacyBackups(File(appContext.filesDir, "backups"))
         invalidateArchiveMetaExclusiveLocked()
     }
 
     companion object {
         private const val DB_NAME = "usage.db"
-        private const val MAX_BACKUPS = 5
-        const val BACKUP_PREFIX_CLEAR = "usage-cleared"
-        const val BACKUP_PREFIX_IMPORT = "usage-before-import"
         private val MOVEMENT_COLUMNS = setOf(
             "msisdn", "event_datetime", "event_date", "volume_raw", "volume_bytes",
             "description", "amount", "occurrence_index", "source_profile",
         )
+        private val RENEWAL_COLUMNS = setOf("msisdn", "event_datetime", "event_date", "description", "amount")
+        private val SIM_LINE_COLUMNS = setOf("msisdn", "label", "status")
+        private val SYNC_META_COLUMNS = setOf("key", "value")
         private const val DB_VERSION = 1
         internal const val UPSERT_BATCH_SIZE = 50
         private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")

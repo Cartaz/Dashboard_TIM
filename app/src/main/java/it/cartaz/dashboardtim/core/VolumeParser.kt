@@ -69,7 +69,7 @@ object VolumeParser {
 
         if (!parsed.isFinite() || parsed < 0.0) return null
         val scaled = parsed * multiplier.toDouble()
-        if (!scaled.isFinite()) return null
+        if (!scaled.isFinite() || scaled >= Long.MAX_VALUE.toDouble()) return null
         return Math.rint(scaled).toLong()
     }
 

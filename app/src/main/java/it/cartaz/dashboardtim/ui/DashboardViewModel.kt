@@ -795,16 +795,17 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearArchive() {
         viewModelScope.launch {
             try {
-                // Months older than what MyTIM still serves cannot be downloaded again: keep a copy.
-                val backup = withContext(Dispatchers.IO) {
-                    storage.backupToDir(UsageStorage.BACKUP_PREFIX_CLEAR).also { storage.clearAllData() }
+                withContext(Dispatchers.IO) {
+                    storage.clearAllData()
                 }
                 refreshFromStorage()
                 showToast(
                     "Archivio svuotato",
-                    "Movimenti locali rimossi. Copia di sicurezza salvata (${backup.name}).",
+                    "Movimenti locali rimossi.",
                     isError = false,
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showToast("Errore archivio", e.message ?: "Impossibile svuotare l'archivio.", isError = true)
             }
