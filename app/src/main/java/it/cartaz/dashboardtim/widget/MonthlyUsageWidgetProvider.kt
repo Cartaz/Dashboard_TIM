@@ -152,10 +152,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         super.onDeleted(context, appWidgetIds)
         widgetsWithLarge.removeAll(appWidgetIds.toSet())
         if (widgetsWithLarge.isEmpty()) {
-            synchronized(REFRESH_LOCK) {
-                cachedChartKey = null
-                cachedChartBmp = null
-            }
+            cachedChartEntry = null
         }
     }
 
@@ -189,21 +186,13 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
         private var lastSnapshot: WidgetSnapshot? = null
         private var scheduledMidnightEpochMs: Long = 0L
         private val widgetsWithLarge = ConcurrentHashMap.newKeySet<Int>()
-        private var cachedGaugeKey: GaugeRenderKey? = null
-        private var cachedGaugeBmp: Bitmap? = null
-        private var cachedChartKey: ChartRenderKey? = null
-        private var cachedChartBmp: Bitmap? = null
+        @Volatile private var cachedGaugeEntry: Pair<GaugeRenderKey, Bitmap>? = null
+        @Volatile private var cachedChartEntry: Pair<ChartRenderKey, Bitmap>? = null
 
-        private fun clearBitmapCachesLocked() {
-            cachedGaugeKey = null
-            cachedGaugeBmp = null
-            cachedChartKey = null
-            cachedChartBmp = null
-        }
-
-        /** Releases cached widget bitmaps under system memory pressure. */
-        fun clearBitmapCaches() = synchronized(REFRESH_LOCK) {
-            clearBitmapCachesLocked()
+        /** Releases cached widget bitmaps under system memory pressure without blocking the Main Thread. */
+        fun clearBitmapCaches() {
+            cachedGaugeEntry = null
+            cachedChartEntry = null
         }
 
         fun refreshAll(context: Context, force: Boolean = false) {
@@ -230,7 +219,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             lastSnapshot = null
             scheduledMidnightEpochMs = 0L
             widgetsWithLarge.clear()
-            clearBitmapCachesLocked()
+            clearBitmapCaches()
             val alarms = appContext.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
             val pending = midnightPendingIntent(
                 appContext,
@@ -289,8 +278,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 val allIds = widgetIds(appContext, manager)
                 if (allIds.isNotEmpty() && allIds.all { it in targetIds }) {
                     if (!includeLarge) {
-                        cachedChartKey = null
-                        cachedChartBmp = null
+                        cachedChartEntry = null
                     }
                     lastSnapshot = snapshot
                 } else if (lastSnapshot != null && lastSnapshot != snapshot) {
@@ -356,8 +344,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             val includeLarge = forceIncludeLarge || anyWidgetNeedsLarge(optionsById.values)
             if (!includeLarge) {
                 // Release cached ~522 KB chart bitmap immediately if no placed widget fits large size.
-                cachedChartKey = null
-                cachedChartBmp = null
+                cachedChartEntry = null
             }
 
             val snapshot = WidgetSnapshot.load(appContext, includeChart = includeLarge)
@@ -489,17 +476,16 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
             val remPct = if (snapshot.hasData) snapshot.remainingPercent.toFloat() else 0f
             val overLimit = snapshot.hasData && snapshot.isOverLimit
             val key = GaugeRenderKey.of(sizePx, remPct, overLimit)
-            val cached = cachedGaugeBmp
-            if (cached != null && !cached.isRecycled && cachedGaugeKey == key) {
-                return cached
+            val cached = cachedGaugeEntry
+            if (cached != null && cached.first == key && !cached.second.isRecycled) {
+                return cached.second
             }
             return WidgetGraphicsRenderer.renderGaugeBitmap(
                 sizePx = sizePx,
                 remainingPercent = remPct,
                 overLimit = overLimit,
             ).also { bmp ->
-                cachedGaugeKey = key
-                cachedGaugeBmp = bmp
+                cachedGaugeEntry = key to bmp
             }
         }
 
@@ -513,9 +499,9 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 density = cappedDensity,
                 points = snapshot.recentPoints,
             )
-            val cached = cachedChartBmp
-            if (cached != null && !cached.isRecycled && cachedChartKey == key) {
-                return cached
+            val cached = cachedChartEntry
+            if (cached != null && cached.first == key && !cached.second.isRecycled) {
+                return cached.second
             }
             return WidgetGraphicsRenderer.renderMiniBarChartBitmap(
                 widthPx = widthPx,
@@ -524,8 +510,7 @@ class MonthlyUsageWidgetProvider : AppWidgetProvider() {
                 dailyBudgetGb = snapshot.idealDailyBudgetGb,
                 density = cappedDensity,
             ).also { bmp ->
-                cachedChartKey = key
-                cachedChartBmp = bmp
+                cachedChartEntry = key to bmp
             }
         }
 

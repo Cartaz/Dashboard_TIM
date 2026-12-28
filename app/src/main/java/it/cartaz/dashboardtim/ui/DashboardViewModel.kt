@@ -203,7 +203,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 val hasSessionFile = sessionStore.hasSavedSessionFile()
                 val (hasSession, sessionMsisdn) = if (diskSettings.activeMsisdn.isEmpty() && hasSessionFile) {
                     val s = sessionStore.loadSession()
-                    s.hasToken() to s.msisdn
+                    (s.hasToken() && !widgetStatus.needsLogin) to s.msisdn
                 } else {
                     (hasSessionFile && !widgetStatus.needsLogin) to ""
                 }
@@ -525,8 +525,10 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                             showLoginScreen = true,
                         )
                     }
-                    widgetStatus.markNeedsLogin()
-                    SyncScheduler.cancelPeriodicSync(app)
+                    withContext(Dispatchers.IO + NonCancellable) {
+                        widgetStatus.markNeedsLogin()
+                        SyncScheduler.cancelPeriodicSync(app)
+                    }
                     MonthlyUsageWidgetProvider.refreshAll(app)
                 }
                 is SyncOutcome.Failure -> finishSyncError(outcome.error)
@@ -575,7 +577,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             val savedOk = withContext(Dispatchers.IO + NonCancellable) {
                 val previous = sessionStore.loadSession()
                 val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
-                val persisted = runCatching { sessionStore.saveSession(session) }.isSuccess
+                val persisted = try {
+                    sessionStore.saveSession(session)
+                    true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
                 if (persisted) {
                     widgetStatus.needsLogin = false
                     SyncScheduler.schedulePeriodicSync(
@@ -622,12 +631,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         val fallbackSettings = _state.value.settings
         val (updatedSettings, settingsErr) = withContext(Dispatchers.IO + NonCancellable) {
             // Start from the saved file: the background worker may have changed it since the app loaded it.
-            val curSettings = runCatching { settingsStore.load() }.getOrDefault(fallbackSettings)
+            val curSettings = try {
+                settingsStore.load()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fallbackSettings
+            }
             val updated = SyncService.applySyncToSettings(curSettings, previousMsisdn, result)
             var err: String? = null
             if (updated != curSettings) {
                 try {
                     settingsStore.save(updated)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     err = e.message
                 }
@@ -686,12 +703,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         showToast("Sincronizzazione annullata", "Nessun errore.", isError = false)
     }
 
-    private fun finishSyncError(err: DashboardError) {
-        if (err is DashboardError.Auth) {
-            widgetStatus.markNeedsLogin()
-            SyncScheduler.cancelPeriodicSync(app)
-        } else {
-            widgetStatus.markSyncError(err.message)
+    private suspend fun finishSyncError(err: DashboardError) {
+        withContext(Dispatchers.IO + NonCancellable) {
+            if (err is DashboardError.Auth) {
+                widgetStatus.markNeedsLogin()
+                SyncScheduler.cancelPeriodicSync(app)
+            } else {
+                widgetStatus.markSyncError(err.message)
+            }
         }
         _state.update { it.copy(syncing = false, syncStatusText = "") }
         MonthlyUsageWidgetProvider.refreshAll(app)
@@ -725,6 +744,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         SyncScheduler.schedulePeriodicSync(app, interval, replaceExisting = true)
                     }
                     null
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     e.message ?: "Impossibile salvare."
                 }

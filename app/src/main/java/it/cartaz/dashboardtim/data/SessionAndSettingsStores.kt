@@ -57,9 +57,8 @@ class AndroidSessionStore(context: Context) : SessionRepository {
             loaded
         } catch (_: GeneralSecurityException) {
             SavedSession().also { cachedSession = it }
-        } catch (_: ProviderException) {
-            SavedSession().also { cachedSession = it }
         } catch (_: Exception) {
+            // Includes transient KeyStore/HAL ProviderException: never poison cachedSession.
             SavedSession()
         }
     }
