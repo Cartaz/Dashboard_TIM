@@ -1,6 +1,7 @@
 package it.cartaz.dashboardtim.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import it.cartaz.dashboardtim.DashboardTimApplication
@@ -37,8 +38,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.InputStream
-import java.io.OutputStream
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.time.LocalDate
 
@@ -73,6 +73,7 @@ data class DashboardUiState(
     val syncing: Boolean = false,
     val syncStatusText: String = "",
     val showLoginScreen: Boolean = false,
+    val previousLoginToken: String = "",
     val showSettings: Boolean = false,
     val showCustomRangeDialog: Boolean = false,
     val initialLoadDone: Boolean = false,
@@ -251,6 +252,15 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             cachedFormattedRows = null
             // Merge only storage-derived fields so sync/toast/login/filter changes made meanwhile survive.
             _state.update { cur ->
+                // Sort/filter may have changed while the snapshot was read: rebuild rows from them.
+                val effectiveRows = if (
+                    cur.sortMode == initialInputs.sortMode &&
+                    cur.hideZeroDays == initialInputs.hideZeroDays
+                ) {
+                    snapshot.rows
+                } else {
+                    SummaryBuilder.buildDailyRowItems(snapshot.summary, today, cur.sortMode, cur.hideZeroDays)
+                }
                 cur.copy(
                     settings = snapshot.settings,
                     startDate = snapshot.startDate,
@@ -266,14 +276,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     storageError = snapshot.storageError,
                     summary = snapshot.summary,
                     initialLoadDone = true,
-                    // Sort/filter may have changed while the snapshot was read: rebuild rows from them.
-                    rows = if (cur.sortMode == initialInputs.sortMode && cur.hideZeroDays == initialInputs.hideZeroDays) {
-                        snapshot.rows
-                    } else {
-                        SummaryBuilder.buildDailyRowItems(snapshot.summary, today, cur.sortMode, cur.hideZeroDays)
-                    },
+                    rows = effectiveRows,
                     chartPoints = snapshot.chartPoints,
-                    selectedDayIso = cur.selectedDayIso.takeIf { iso -> snapshot.rows.any { it.isoDate == iso } }.orEmpty(),
+                    selectedDayIso = cur.selectedDayIso.takeIf { iso -> effectiveRows.any { it.isoDate == iso } }.orEmpty(),
                 )
             }
             lastLoadedSignature = if (snapshot.storageError == null) sig else null
@@ -402,32 +407,16 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         _state.update { it.copy(showCustomRangeDialog = false) }
     }
 
-    fun applyCustomRange(startText: String, endText: String) {
+    fun applyCustomRange(startText: String, endText: String): String? {
         val start = DateRanges.parseUserDate(startText)
-        if (start == null) {
-            showToast("Data non valida", "Usa il formato GG/MM/AAAA (es. 15/11/2026).", isError = true)
-            return
-        }
+            ?: return "Data iniziale non valida. Usa il formato GG/MM/AAAA (es. 15/11/2026)."
         val end = DateRanges.parseUserDate(endText)
-        if (end == null) {
-            showToast("Data non valida", "Usa il formato GG/MM/AAAA (es. 14/12/2026).", isError = true)
-            return
-        }
+            ?: return "Data finale non valida. Usa il formato GG/MM/AAAA (es. 14/12/2026)."
         if (end.isBefore(start)) {
-            showToast(
-                "Intervallo non valido",
-                "La data finale deve essere uguale o successiva a quella iniziale.",
-                isError = true,
-            )
-            return
+            return "La data finale deve essere uguale o successiva a quella iniziale."
         }
         if (DateRanges.daysInclusive(start, end) > TimDefaults.MAX_RANGE_DAYS) {
-            showToast(
-                "Intervallo troppo lungo",
-                "Scegli al massimo ${TimDefaults.MAX_RANGE_DAYS} giorni.",
-                isError = true,
-            )
-            return
+            return "Scegli al massimo ${TimDefaults.MAX_RANGE_DAYS} giorni."
         }
         _state.update {
             it.copy(
@@ -438,6 +427,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         refreshFromStorage(updateWidgets = false)
+        return null
     }
 
     fun setSortMode(mode: SortMode) {
@@ -463,6 +453,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun launchSyncJob(fallbackError: String, block: suspend () -> Unit) {
+        syncJob?.cancel()
         syncJob = viewModelScope.launch {
             try {
                 block()
@@ -482,7 +473,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        if (forceLogin || widgetStatus.needsLogin) {
+        if (forceLogin) {
             openInteractiveLoginFlow()
             return
         }
@@ -490,8 +481,6 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         launchSyncJob("Errore imprevisto.") {
             disconnectJob?.join()
             saveSettingsJob?.join()
-            val currentSettings = _state.value.settings
-            val currentMsisdn = _state.value.msisdn
 
             _state.update {
                 it.copy(
@@ -500,9 +489,30 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                 )
             }
 
+            val (needsLogin, freshSettings) = withContext(Dispatchers.IO) {
+                widgetStatus.needsLogin to settingsStore.load()
+            }
+            if (needsLogin) {
+                _state.update { it.copy(syncStatusText = "Verifica connessione a MyTIM…") }
+                val prevToken = withContext(Dispatchers.IO) {
+                    TimApiClient.checkMyTimReachable()
+                    sessionStore.loadSession().authToken
+                }
+                _state.update {
+                    it.copy(
+                        syncing = false,
+                        syncStatusText = "",
+                        previousLoginToken = prevToken,
+                        showLoginScreen = true,
+                    )
+                }
+                return@launchSyncJob
+            }
+
+            val currentMsisdn = _state.value.msisdn.ifEmpty { freshSettings.activeMsisdn }
             val request = SyncRequest(
                 msisdn = currentMsisdn,
-                fullHistory = currentSettings.syncHistoryMonths,
+                fullHistory = freshSettings.syncHistoryMonths,
             )
 
             val outcome = withContext(Dispatchers.IO) {
@@ -518,17 +528,20 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
             when (outcome) {
                 is SyncOutcome.Success -> finishSyncSuccess(currentMsisdn, outcome.result)
                 is SyncOutcome.NeedsInteractiveLogin -> {
+                    val prevToken = withContext(Dispatchers.IO + NonCancellable) {
+                        val token = sessionStore.loadSession().authToken
+                        widgetStatus.markNeedsLogin()
+                        SyncScheduler.cancelPeriodicSync(app)
+                        MonthlyUsageWidgetProvider.refreshAll(app)
+                        token
+                    }
                     _state.update {
                         it.copy(
                             syncing = false,
                             syncStatusText = "",
+                            previousLoginToken = prevToken,
                             showLoginScreen = true,
                         )
-                    }
-                    withContext(Dispatchers.IO + NonCancellable) {
-                        widgetStatus.markNeedsLogin()
-                        SyncScheduler.cancelPeriodicSync(app)
-                        MonthlyUsageWidgetProvider.refreshAll(app)
                     }
                 }
                 is SyncOutcome.Failure -> finishSyncError(outcome.error)
@@ -548,11 +561,15 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     syncStatusText = "Verifica connessione a MyTIM…",
                 )
             }
-            withContext(Dispatchers.IO) { TimApiClient.checkMyTimReachable() }
+            val prevToken = withContext(Dispatchers.IO) {
+                TimApiClient.checkMyTimReachable()
+                sessionStore.loadSession().authToken
+            }
             _state.update {
                 it.copy(
                     syncing = false,
                     syncStatusText = "",
+                    previousLoginToken = prevToken,
                     showLoginScreen = true,
                 )
             }
@@ -565,6 +582,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         _state.update {
             it.copy(
                 showLoginScreen = false,
+                previousLoginToken = "",
                 syncing = true,
                 syncStatusText = "Accesso riuscito! Scarico i consumi…",
             )
@@ -573,10 +591,11 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         launchSyncJob("Errore imprevisto.") {
             disconnectJob?.join()
             saveSettingsJob?.join()
-            val currentMsisdn = _state.value.msisdn
-            val savedOk = withContext(Dispatchers.IO + NonCancellable) {
+            val (savedOk, freshSettings) = withContext(Dispatchers.IO + NonCancellable) {
+                val diskSettings = settingsStore.load()
+                val preferredMsisdn = _state.value.msisdn.ifEmpty { diskSettings.activeMsisdn }
                 val previous = sessionStore.loadSession()
-                val session = tokens.toSession(previous.copy(msisdn = currentMsisdn.ifEmpty { previous.msisdn }))
+                val session = tokens.toSession(previous.copy(msisdn = preferredMsisdn.ifEmpty { previous.msisdn }))
                 val persisted = try {
                     sessionStore.saveSession(session)
                     true
@@ -589,17 +608,18 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     widgetStatus.needsLogin = false
                     SyncScheduler.schedulePeriodicSync(
                         app,
-                        _state.value.settings.autoSyncIntervalHours,
+                        diskSettings.autoSyncIntervalHours,
                         replaceExisting = false,
                     )
                 }
-                persisted
+                persisted to diskSettings
             }
             _state.update { it.copy(hasSession = savedOk) }
 
+            val currentMsisdn = _state.value.msisdn.ifEmpty { freshSettings.activeMsisdn }
             val request = SyncRequest(
                 msisdn = currentMsisdn,
-                fullHistory = _state.value.settings.syncHistoryMonths,
+                fullHistory = freshSettings.syncHistoryMonths,
             )
             val client = TimApiClient(token)
             val result = withContext(Dispatchers.IO) {
@@ -611,10 +631,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun currentSavedToken(): String = sessionStore.loadSession().authToken
-
     fun onWebLoginDismissed() {
-        _state.update { it.copy(showLoginScreen = false) }
+        _state.update { it.copy(showLoginScreen = false, previousLoginToken = "") }
     }
 
     fun cancelSync() {
@@ -696,11 +714,14 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun finishSyncCancelled() {
-        val wasWidgetSyncing = widgetStatus.isSyncing
-        if (wasWidgetSyncing) widgetStatus.isSyncing = false
         _state.update { it.copy(syncing = false, syncStatusText = "") }
-        if (wasWidgetSyncing) MonthlyUsageWidgetProvider.refreshAll(app)
         showToast("Sincronizzazione annullata", "Nessun errore.", isError = false)
+        viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            if (widgetStatus.isSyncing && !SyncService.isSyncInProgress()) {
+                widgetStatus.isSyncing = false
+                MonthlyUsageWidgetProvider.refreshAll(app)
+            }
+        }
     }
 
     private suspend fun finishSyncError(err: DashboardError) {
@@ -793,10 +814,22 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun clearArchive() {
+        cancelSync()
         viewModelScope.launch {
             try {
+                disconnectJob?.join()
                 withContext(Dispatchers.IO) {
-                    storage.clearAllData()
+                    SyncScheduler.cancelAllSyncWork(app)
+                    try {
+                        storage.clearAllData()
+                    } finally {
+                        withContext(NonCancellable) {
+                            if (widgetStatus.isSyncing && !SyncService.isSyncInProgress()) {
+                                widgetStatus.isSyncing = false
+                            }
+                            SyncScheduler.syncStartupPeriodicSchedule(app)
+                        }
+                    }
                 }
                 refreshFromStorage()
                 showToast(
@@ -818,10 +851,9 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
         return "tim_${line}_${DateRanges.formatDateIso(cur.startDate)}_${DateRanges.formatDateIso(cur.endDate)}.csv"
     }
 
-    fun exportCsvTo(outputStream: OutputStream) {
+    fun exportCsvTo(uri: Uri) {
         val cur = _state.value
         if (cur.msisdn.isEmpty() || !cur.hasData) {
-            runCatching { outputStream.close() }
             showToast("Nessun dato", "Sincronizza prima il tuo account MyTIM.", isError = true)
             return
         }
@@ -831,24 +863,30 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     val through = cur.summary.dataThrough
                     val downloadedDays = cur.summary.days.filter { !it.day.isAfter(through) }
                     val csv = SummaryBuilder.renderPeriodCsv(downloadedDays)
-                    outputStream.use { it.write(csv.toByteArray(StandardCharsets.UTF_8)) }
+                    val out = app.contentResolver.openOutputStream(uri)
+                        ?: throw IOException("Impossibile aprire il file di destinazione.")
+                    out.use { it.write(csv.toByteArray(StandardCharsets.UTF_8)) }
                     downloadedDays.size
                 }
                 showToast("CSV esportato", "$count giorni esportati correttamente.", isError = false)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showToast("Esportazione fallita", e.message ?: "Errore scrittura CSV.", isError = true)
             }
         }
     }
 
-    fun exportDatabaseBackupTo(outputStream: OutputStream) {
+    fun exportDatabaseBackupTo(uri: Uri) {
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
-                    val tmp = File(app.cacheDir, "dashboard-tim-export.db")
+                    val tmp = File.createTempFile("dashboard-tim-export-", ".db", app.cacheDir)
                     try {
                         storage.backupTo(tmp)
-                        outputStream.use { out -> tmp.inputStream().use { it.copyTo(out) } }
+                        val out = app.contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Impossibile aprire il file di destinazione.")
+                        out.use { dest -> tmp.inputStream().use { it.copyTo(dest) } }
                     } finally {
                         tmp.delete()
                     }
@@ -858,27 +896,39 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     "Database SQLite salvato (compatibile con Dashboard TIM desktop).",
                     isError = false,
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showToast("Backup fallito", e.message ?: "Impossibile esportare l'archivio.", isError = true)
             }
         }
     }
 
-    fun importDatabaseBackupFrom(inputStream: InputStream) {
+    fun importDatabaseBackupFrom(uri: Uri) {
+        cancelSync()
         viewModelScope.launch {
             try {
                 disconnectJob?.join()
                 withContext(Dispatchers.IO) {
-                    val tmp = File(app.cacheDir, "dashboard-tim-import.db")
+                    SyncScheduler.cancelAllSyncWork(app)
+                    val tmp = File.createTempFile("dashboard-tim-import-", ".db", app.cacheDir)
                     try {
-                        tmp.outputStream().use { out -> inputStream.use { it.copyTo(out) } }
+                        val input = app.contentResolver.openInputStream(uri)
+                            ?: throw IOException("Impossibile leggere il file selezionato.")
+                        tmp.outputStream().use { out -> input.use { it.copyTo(out) } }
                         storage.importFrom(tmp)
+                        // Importing an archive does not log in: only clear the prompt if a session exists.
+                        if (sessionStore.hasSavedSessionFile() && sessionStore.loadSession().hasToken()) {
+                            widgetStatus.needsLogin = false
+                        }
                     } finally {
                         tmp.delete()
-                    }
-                    // Importing an archive does not log in: only clear the prompt if a session exists.
-                    if (sessionStore.hasSavedSessionFile() && sessionStore.loadSession().hasToken()) {
-                        widgetStatus.needsLogin = false
+                        withContext(NonCancellable) {
+                            if (widgetStatus.isSyncing && !SyncService.isSyncInProgress()) {
+                                widgetStatus.isSyncing = false
+                            }
+                            SyncScheduler.syncStartupPeriodicSchedule(app)
+                        }
                     }
                 }
                 refreshFromStorage()
@@ -887,6 +937,8 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                     "Lo storico SQLite è stato caricato correttamente.",
                     isError = false,
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showToast("Importazione fallita", e.message ?: "File database non valido.", isError = true)
             }

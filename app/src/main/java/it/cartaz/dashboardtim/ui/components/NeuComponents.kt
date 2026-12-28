@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -55,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import it.cartaz.dashboardtim.core.ChartPoint
 import it.cartaz.dashboardtim.core.SummaryBuilder
 import it.cartaz.dashboardtim.core.VolumeParser
+import it.cartaz.dashboardtim.ui.ToastBanner
 import it.cartaz.dashboardtim.ui.theme.TimPalette
 import kotlin.math.cos
 import kotlin.math.max
@@ -175,6 +177,48 @@ fun neuTextFieldColors(): TextFieldColors = OutlinedTextFieldDefaults.colors(
     unfocusedBorderColor = TimPalette.BorderSubtle,
     cursorColor = TimPalette.Accent,
 )
+
+@Composable
+fun ToastCard(
+    toast: ToastBanner,
+    onDismiss: () -> Unit,
+) {
+    NeuRaisedCard(
+        radius = 16.dp,
+        accentRim = !toast.isError,
+        contentPadding = PaddingValues(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onDismiss),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(if (toast.isError) TimPalette.Danger else TimPalette.Accent),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = toast.title,
+                    color = TimPalette.TextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = toast.message,
+                    color = TimPalette.TextSecondary,
+                    fontSize = 12.sp,
+                )
+            }
+        }
+    }
+}
 
 @Composable
 fun SectionEyebrow(
