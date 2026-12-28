@@ -1,8 +1,10 @@
 package it.cartaz.dashboardtim.data
 
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.database.sqlite.SQLiteStatement
 import it.cartaz.dashboardtim.core.DailyUsage
 import it.cartaz.dashboardtim.core.DashboardError
 import it.cartaz.dashboardtim.core.DataMovement
@@ -397,7 +399,7 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
-    private fun bindSingleMovement(stmt: android.database.sqlite.SQLiteStatement, m: DataMovement) {
+    private fun bindSingleMovement(stmt: SQLiteStatement, m: DataMovement) {
         stmt.bindString(1, m.msisdn)
         stmt.bindString(2, m.eventDatetime)
         stmt.bindString(3, m.eventDate)
@@ -409,7 +411,7 @@ class UsageStorage(context: Context) : StorageRepository {
         stmt.bindString(9, m.sourceProfile)
     }
 
-    private fun bindAndExecuteBatch(stmt: android.database.sqlite.SQLiteStatement, batch: List<DataMovement>) {
+    private fun bindAndExecuteBatch(stmt: SQLiteStatement, batch: List<DataMovement>) {
         var idx = 1
         for (i in 0 until batch.size) {
             val m = batch[i]
@@ -453,7 +455,7 @@ class UsageStorage(context: Context) : StorageRepository {
 
     private fun recomputeDaySummaryFromTableLocked(
         db: SQLiteDatabase,
-        summaryStmt: android.database.sqlite.SQLiteStatement,
+        summaryStmt: SQLiteStatement,
         msisdn: String,
         eventDate: String,
         hashPair: LongArray,
@@ -529,52 +531,29 @@ class UsageStorage(context: Context) : StorageRepository {
         }
     }
 
+    private fun Cursor.toRenewalEvent(): RenewalEvent = RenewalEvent(
+        msisdn = getString(0),
+        eventDatetime = getString(1),
+        eventDate = getString(2),
+        description = getString(3),
+        amount = getDouble(4),
+    )
+
     override fun renewals(msisdn: String): List<RenewalEvent> = withReadDb {
         val db = readableDb()
         val result = mutableListOf<RenewalEvent>()
-        db.rawQuery(
-            """
-            SELECT msisdn, event_datetime, event_date, description, amount
-            FROM renewals
-            WHERE msisdn = ?
-            ORDER BY event_datetime DESC
-            """.trimIndent(),
-            arrayOf(msisdn),
-        ).use { cursor ->
+        db.rawQuery(RENEWALS_SELECT_SQL, arrayOf(msisdn)).use { cursor ->
             while (cursor.moveToNext()) {
-                result.add(
-                    RenewalEvent(
-                        msisdn = cursor.getString(0),
-                        eventDatetime = cursor.getString(1),
-                        eventDate = cursor.getString(2),
-                        description = cursor.getString(3),
-                        amount = cursor.getDouble(4),
-                    ),
-                )
+                result.add(cursor.toRenewalEvent())
             }
         }
         result
     }
 
     private fun latestRenewalLocked(db: SQLiteDatabase, msisdn: String): RenewalEvent? =
-        db.rawQuery(
-            """
-            SELECT msisdn, event_datetime, event_date, description, amount
-            FROM renewals
-            WHERE msisdn = ?
-            ORDER BY event_datetime DESC
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(msisdn),
-        ).use { cursor ->
+        db.rawQuery("$RENEWALS_SELECT_SQL LIMIT 1", arrayOf(msisdn)).use { cursor ->
             if (!cursor.moveToFirst()) return null
-            RenewalEvent(
-                msisdn = cursor.getString(0),
-                eventDatetime = cursor.getString(1),
-                eventDate = cursor.getString(2),
-                description = cursor.getString(3),
-                amount = cursor.getDouble(4),
-            )
+            cursor.toRenewalEvent()
         }
 
     override fun setMetadataBatch(entries: Map<String, String>) = withWriteDb {
@@ -673,6 +652,20 @@ class UsageStorage(context: Context) : StorageRepository {
         return byDate
     }
 
+    private inline fun <T> withSeqlockRead(block: (Long) -> T): T = withReadDb {
+        repeat(3) {
+            val v1 = dataVersionCounter.get()
+            if ((v1 and 1L) == 0L) {
+                val snap = block(v1)
+                if (dataVersionCounter.get() == v1) return@withReadDb snap
+            }
+            Thread.yield()
+        }
+        synchronized(writeMutex) {
+            block(dataVersionCounter.get())
+        }
+    }
+
     /**
      * Reads all dashboard state under a shared WAL read lock with seqlock validation so reads run
      * concurrently with background sync writes without ever returning a torn snapshot or poisoning
@@ -685,22 +678,10 @@ class UsageStorage(context: Context) : StorageRepository {
         endDate: LocalDate,
         limitGb: Double,
         today: LocalDate,
-    ): DashboardDbSnapshot = withReadDb {
-        repeat(3) {
-            val v1 = dataVersionCounter.get()
-            if ((v1 and 1L) == 0L) {
-                val snap = readDashboardSnapshotOnce(
-                    preferredMsisdn, sessionMsisdn, startDate, endDate, limitGb, today, v1,
-                )
-                if (dataVersionCounter.get() == v1) return@withReadDb snap
-            }
-            Thread.yield()
-        }
-        synchronized(writeMutex) {
-            readDashboardSnapshotOnce(
-                preferredMsisdn, sessionMsisdn, startDate, endDate, limitGb, today, dataVersionCounter.get(),
-            )
-        }
+    ): DashboardDbSnapshot = withSeqlockRead { version ->
+        readDashboardSnapshotOnce(
+            preferredMsisdn, sessionMsisdn, startDate, endDate, limitGb, today, version,
+        )
     }
 
     private fun readDashboardSnapshotOnce(
@@ -819,18 +800,8 @@ class UsageStorage(context: Context) : StorageRepository {
         endDate: LocalDate,
         limitGb: Double,
         today: LocalDate,
-    ): WidgetDbSnapshot = withReadDb {
-        repeat(3) {
-            val v1 = dataVersionCounter.get()
-            if ((v1 and 1L) == 0L) {
-                val snap = readWidgetCycleSnapshotOnce(msisdn, startDate, endDate, limitGb, today)
-                if (dataVersionCounter.get() == v1) return@withReadDb snap
-            }
-            Thread.yield()
-        }
-        synchronized(writeMutex) {
-            readWidgetCycleSnapshotOnce(msisdn, startDate, endDate, limitGb, today)
-        }
+    ): WidgetDbSnapshot = withSeqlockRead {
+        readWidgetCycleSnapshotOnce(msisdn, startDate, endDate, limitGb, today)
     }
 
     private fun readWidgetCycleSnapshotOnce(
@@ -1012,6 +983,10 @@ class UsageStorage(context: Context) : StorageRepository {
                 "WHERE volume_bytes != excluded.volume_bytes " +
                 "OR amount != excluded.amount " +
                 "OR source_profile != excluded.source_profile"
+
+        private const val RENEWALS_SELECT_SQL =
+            "SELECT msisdn, event_datetime, event_date, description, amount " +
+                "FROM renewals WHERE msisdn = ? ORDER BY event_datetime DESC"
 
         private val SINGLE_UPSERT_SQL = "$UPSERT_PREFIX(?,?,?,?,?,?,?,?,?)$UPSERT_SUFFIX"
         private val BATCH_UPSERT_SQL: String = buildString(UPSERT_BATCH_SIZE * 20 + 256) {
