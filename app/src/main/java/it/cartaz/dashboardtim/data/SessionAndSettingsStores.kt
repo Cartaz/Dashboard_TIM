@@ -47,7 +47,11 @@ class AndroidSessionStore(context: Context) : SessionRepository {
             }
             val iv = raw.copyOfRange(0, IV_LEN)
             val cipherText = raw.copyOfRange(IV_LEN, raw.size)
-            val plainBytes = decryptWithKeyRetry(iv, cipherText)
+            val plainBytes = withKeyRetry { key ->
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+                cipher.doFinal(cipherText)
+            }
             val loaded = SavedSession.fromJsonStr(String(plainBytes, StandardCharsets.UTF_8))
             cachedSession = loaded
             loaded
@@ -70,7 +74,16 @@ class AndroidSessionStore(context: Context) : SessionRepository {
                     refreshToken = session.refreshToken.trim(),
                 )
                 val plainBytes = normalized.toJsonStr().toByteArray(StandardCharsets.UTF_8)
-                val payload = encryptWithKeyRetry(plainBytes)
+                val payload = withKeyRetry { key ->
+                    val cipher = Cipher.getInstance(TRANSFORMATION)
+                    cipher.init(Cipher.ENCRYPT_MODE, key)
+                    val iv = cipher.iv
+                    val encrypted = cipher.doFinal(plainBytes)
+                    ByteArray(iv.size + encrypted.size).also { out ->
+                        System.arraycopy(iv, 0, out, 0, iv.size)
+                        System.arraycopy(encrypted, 0, out, iv.size, encrypted.size)
+                    }
+                }
                 atomicWriteBytes(sessionFile, payload)
                 cachedSession = normalized
             } catch (e: Exception) {
@@ -103,46 +116,18 @@ class AndroidSessionStore(context: Context) : SessionRepository {
         }
     }
 
-    private fun decryptWithKeyRetry(iv: ByteArray, cipherText: ByteArray): ByteArray {
-        fun decrypt(key: SecretKey): ByteArray {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            return cipher.doFinal(cipherText)
-        }
+    private inline fun <T> withKeyRetry(op: (SecretKey) -> T): T {
+        val hadCachedKey = cachedKey != null
         return try {
-            decrypt(getOrCreateKeyLocked())
+            op(getOrCreateKeyLocked())
         } catch (e: GeneralSecurityException) {
-            if (cachedKey == null) throw e
+            if (!hadCachedKey) throw e
             cachedKey = null
-            decrypt(getOrCreateKeyLocked())
+            op(getOrCreateKeyLocked())
         } catch (e: ProviderException) {
-            if (cachedKey == null) throw e
+            if (!hadCachedKey) throw e
             cachedKey = null
-            decrypt(getOrCreateKeyLocked())
-        }
-    }
-
-    private fun encryptWithKeyRetry(plainBytes: ByteArray): ByteArray {
-        fun encrypt(key: SecretKey): ByteArray {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv
-            val encrypted = cipher.doFinal(plainBytes)
-            val payload = ByteArray(iv.size + encrypted.size)
-            System.arraycopy(iv, 0, payload, 0, iv.size)
-            System.arraycopy(encrypted, 0, payload, iv.size, encrypted.size)
-            return payload
-        }
-        return try {
-            encrypt(getOrCreateKeyLocked())
-        } catch (e: GeneralSecurityException) {
-            if (cachedKey == null) throw e
-            cachedKey = null
-            encrypt(getOrCreateKeyLocked())
-        } catch (e: ProviderException) {
-            if (cachedKey == null) throw e
-            cachedKey = null
-            encrypt(getOrCreateKeyLocked())
+            op(getOrCreateKeyLocked())
         }
     }
 
