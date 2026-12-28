@@ -43,7 +43,7 @@ object TimPalette {
 
 private val DarkColors = darkColorScheme(
     primary = TimPalette.Accent,
-    onPrimary = Color(0xFF141414),
+    onPrimary = TimPalette.Surface,
     primaryContainer = Color(0xFF2B180B),
     onPrimaryContainer = TimPalette.Accent,
     secondary = TimPalette.TextSecondary,

@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -40,6 +39,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
@@ -73,9 +73,7 @@ private val ACCENT_BORDER_BRUSH = Brush.linearGradient(
 private val INSET_BORDER_BRUSH = Brush.linearGradient(
     listOf(TimPalette.InsetDark, TimPalette.InsetLight),
 )
-private val DANGER_BORDER_BRUSH = Brush.linearGradient(
-    listOf(TimPalette.DangerBorder, TimPalette.DangerBorder),
-)
+private val DANGER_BORDER_BRUSH = SolidColor(TimPalette.DangerBorder)
 private val CHIP_SHAPE = RoundedCornerShape(14.dp)
 
 @Composable
@@ -477,7 +475,7 @@ private fun DailyBarChartPlot(
     }
 
     // Wrap selectedIdx in a state holder read only inside onDrawBehind so drawWithCache
-    // never invalidates cached static bar Paths when the user taps between days.
+    // never invalidates cached static bar geometry when the user taps between days.
     val selectedIdxState = remember { androidx.compose.runtime.mutableIntStateOf(selectedIdx) }
     selectedIdxState.intValue = selectedIdx
 

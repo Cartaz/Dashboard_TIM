@@ -12,7 +12,6 @@ import it.cartaz.dashboardtim.core.DateRanges
 import it.cartaz.dashboardtim.core.PeriodSummary
 import it.cartaz.dashboardtim.core.PresetMode
 import it.cartaz.dashboardtim.core.RenewalDetection
-import it.cartaz.dashboardtim.core.SavedSession
 import it.cartaz.dashboardtim.core.SimLine
 import it.cartaz.dashboardtim.core.SortMode
 import it.cartaz.dashboardtim.core.SummaryBuilder

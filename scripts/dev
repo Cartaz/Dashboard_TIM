@@ -197,7 +197,6 @@ xml_file = sys.argv[1]
 root = ET.parse(xml_file).getroot()
 errors = []
 warnings = Counter()
-infos = 0
 for issue in root.findall("issue"):
     sev = issue.attrib.get("severity", "")
     iid = issue.attrib.get("id", "unknown")
@@ -207,8 +206,6 @@ for issue in root.findall("issue"):
         errors.append(f"  ERROR [{iid}] {loc_s}: {issue.attrib.get('message','')}")
     elif sev == "Warning":
         warnings[iid] += 1
-    else:
-        infos += 1
 
 top_w = ", ".join(f"{k}:{v}" for k, v in warnings.most_common(5))
 print(f"lint: {len(errors)} errors, {sum(warnings.values())} warnings" + (f" ({top_w})" if top_w else ""))

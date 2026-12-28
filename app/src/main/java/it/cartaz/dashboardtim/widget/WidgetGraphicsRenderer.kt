@@ -18,7 +18,7 @@ import kotlin.math.sin
 
 /**
  * High-DPI Canvas renderers for the Home Screen Widget:
- * - Signature 260° open speedometer arc gauge (matching desktop `widgets.rs`)
+ * - Signature 260° open speedometer arc gauge (matching the app's arc gauge)
  * - Compact 14-day daily usage bar chart with dashed daily budget line
  */
 object WidgetGraphicsRenderer {
@@ -88,11 +88,9 @@ object WidgetGraphicsRenderer {
                 isWarn -> TimPalette.GaugeWarn.toArgb()
                 else -> TimPalette.Accent.toArgb()
             }
-            val glowColor = if (overLimit) {
-                Color.argb(56, 255, 77, 61)
-            } else {
-                Color.argb(56, 255, 102, 0)
-            }
+            val glowColor = (if (overLimit) TimPalette.Danger else TimPalette.Accent)
+                .copy(alpha = 56f / 255f)
+                .toArgb()
 
             val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
@@ -150,7 +148,7 @@ object WidgetGraphicsRenderer {
             val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = max(1.2f, density * 1.1f)
-                color = Color.argb(128, 255, 102, 0)
+                color = TimPalette.Accent.copy(alpha = 128f / 255f).toArgb()
                 pathEffect = DashPathEffect(floatArrayOf(4f * density, 4f * density), 0f)
             }
             val p = Path().apply {
