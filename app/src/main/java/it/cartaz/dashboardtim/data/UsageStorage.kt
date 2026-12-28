@@ -983,13 +983,13 @@ class UsageStorage(context: Context) : StorageRepository {
 
     companion object {
         private const val DB_NAME = "usage.db"
-        private val MOVEMENT_COLUMNS = setOf(
+        internal val MOVEMENT_COLUMNS = setOf(
             "msisdn", "event_datetime", "event_date", "volume_raw", "volume_bytes",
             "description", "amount", "occurrence_index", "source_profile",
         )
-        private val RENEWAL_COLUMNS = setOf("msisdn", "event_datetime", "event_date", "description", "amount")
-        private val SIM_LINE_COLUMNS = setOf("msisdn", "label", "status")
-        private val SYNC_META_COLUMNS = setOf("key", "value")
+        internal val RENEWAL_COLUMNS = setOf("msisdn", "event_datetime", "event_date", "description", "amount")
+        internal val SIM_LINE_COLUMNS = setOf("msisdn", "status", "line_type", "active", "updated_at")
+        internal val SYNC_META_COLUMNS = setOf("key", "value")
         private const val DB_VERSION = 1
         internal const val UPSERT_BATCH_SIZE = 50
         private val ISO_DT_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss")
@@ -1166,9 +1166,7 @@ class UsageStorage(context: Context) : StorageRepository {
             }
         }
 
-        private fun createSchema(db: SQLiteDatabase) {
-            db.execSQL(
-                """
+        internal val DATA_MOVEMENTS_DDL = """
                 CREATE TABLE IF NOT EXISTS data_movements (
                     msisdn TEXT NOT NULL,
                     event_datetime TEXT NOT NULL,
@@ -1181,8 +1179,38 @@ class UsageStorage(context: Context) : StorageRepository {
                     source_profile TEXT NOT NULL DEFAULT 'PROF16',
                     PRIMARY KEY (msisdn, event_datetime, volume_raw, description, occurrence_index)
                 )
-                """.trimIndent(),
-            )
+        """.trimIndent()
+
+        internal val RENEWALS_DDL = """
+                CREATE TABLE IF NOT EXISTS renewals (
+                    msisdn TEXT NOT NULL,
+                    event_datetime TEXT NOT NULL,
+                    event_date TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (msisdn, event_datetime, description)
+                )
+        """.trimIndent()
+
+        internal val SIM_LINES_DDL = """
+                CREATE TABLE IF NOT EXISTS sim_lines (
+                    msisdn TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'ATTIVO',
+                    line_type TEXT NOT NULL DEFAULT 'PP',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                )
+        """.trimIndent()
+
+        internal val SYNC_METADATA_DDL = """
+                CREATE TABLE IF NOT EXISTS sync_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+        """.trimIndent()
+
+        private fun createSchema(db: SQLiteDatabase) {
+            db.execSQL(DATA_MOVEMENTS_DDL)
             db.execSQL(
                 """
                 CREATE INDEX IF NOT EXISTS idx_movements_msisdn_date
@@ -1204,37 +1232,9 @@ class UsageStorage(context: Context) : StorageRepository {
                 ) WITHOUT ROWID
                 """.trimIndent(),
             )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS renewals (
-                    msisdn TEXT NOT NULL,
-                    event_datetime TEXT NOT NULL,
-                    event_date TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    amount REAL NOT NULL DEFAULT 0.0,
-                    PRIMARY KEY (msisdn, event_datetime, description)
-                )
-                """.trimIndent(),
-            )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS sim_lines (
-                    msisdn TEXT PRIMARY KEY,
-                    status TEXT NOT NULL DEFAULT 'ATTIVO',
-                    line_type TEXT NOT NULL DEFAULT 'PP',
-                    active INTEGER NOT NULL DEFAULT 1,
-                    updated_at TEXT NOT NULL
-                )
-                """.trimIndent(),
-            )
-            db.execSQL(
-                """
-                CREATE TABLE IF NOT EXISTS sync_metadata (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """.trimIndent(),
-            )
+            db.execSQL(RENEWALS_DDL)
+            db.execSQL(SIM_LINES_DDL)
+            db.execSQL(SYNC_METADATA_DDL)
         }
     }
 }

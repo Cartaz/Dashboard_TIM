@@ -76,4 +76,21 @@ class UsageStorageHashTest {
         assertFalse(UsageStorage.hasDuplicatePrimaryKeys(listOf(m1, m3, m0)))
         assertTrue(UsageStorage.hasDuplicatePrimaryKeys(listOf(m1, m3, m0, m1Dup)))
     }
+
+    @Test
+    fun importColumnValidatorsMatchCreateSchemaDdl() {
+        fun ddlColumns(ddl: String): Set<String> {
+            val body = ddl.substringAfter('(').substringBeforeLast(')')
+            return body.lines()
+                .map { it.trim().trimEnd(',') }
+                .filter { it.isNotEmpty() && !it.startsWith("PRIMARY KEY", ignoreCase = true) }
+                .map { it.substringBefore(' ') }
+                .toSet()
+        }
+
+        assertEquals(ddlColumns(UsageStorage.DATA_MOVEMENTS_DDL), UsageStorage.MOVEMENT_COLUMNS)
+        assertEquals(ddlColumns(UsageStorage.RENEWALS_DDL), UsageStorage.RENEWAL_COLUMNS)
+        assertEquals(ddlColumns(UsageStorage.SIM_LINES_DDL), UsageStorage.SIM_LINE_COLUMNS)
+        assertEquals(ddlColumns(UsageStorage.SYNC_METADATA_DDL), UsageStorage.SYNC_META_COLUMNS)
+    }
 }

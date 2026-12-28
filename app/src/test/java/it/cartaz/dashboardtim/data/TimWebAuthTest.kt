@@ -30,6 +30,7 @@ class TimWebAuthTest {
     @Test
     fun trafficAndLoginUrlClassification() {
         assertTrue(TimWebAuth.isLoggedInTrafficUrl("https://mytim.tim.it/area-personale/traffico"))
+        assertTrue(TimWebAuth.isLoggedInTrafficUrl("https://mytim.tim.it/area-personale/traffico?tab=a|b#sec[1]"))
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("http://mytim.tim.it/area-personale/traffico"))
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://evil.example/?mytim.tim.it"))
         assertFalse(TimWebAuth.isLoggedInTrafficUrl("https://mytim.tim.it.evil.example/area-personale"))

@@ -91,11 +91,6 @@ fun MyTimLoginScreen(
     fun startLegacyFlow() {
         if (legacyMode || captured) return
         legacyMode = true
-        scope.launch {
-            TimWebAuth.clearAuthTokenCookies()
-            legacyReady = true
-            webViewRef?.loadUrl(TimDefaults.MYTIM_TRAFFIC_URL)
-        }
     }
 
     fun handleCallback(callback: TimOAuth.Callback) {
@@ -125,9 +120,14 @@ fun MyTimLoginScreen(
         }
     }
 
-    // Legacy fallback: poll the website's authToken cookie once cookies are cleared and traffic page loads.
-    LaunchedEffect(legacyMode, legacyReady) {
-        if (!legacyMode || !legacyReady) return@LaunchedEffect
+    // Legacy fallback: clear stale authToken cookies once, load traffic page, then poll cookie.
+    LaunchedEffect(legacyMode) {
+        if (!legacyMode) return@LaunchedEffect
+        if (!legacyReady) {
+            TimWebAuth.clearAuthTokenCookies()
+            legacyReady = true
+            webViewRef?.loadUrl(TimDefaults.MYTIM_TRAFFIC_URL)
+        }
         while (!captured) {
             delay(450L)
             val url = webViewRef?.url ?: currentUrl
@@ -268,7 +268,11 @@ fun MyTimLoginScreen(
                         }
                     }
                     webViewRef = this
-                    loadUrl(if (legacyMode) TimDefaults.MYTIM_TRAFFIC_URL else pkce.authorizeUrl())
+                    if (!legacyMode) {
+                        loadUrl(pkce.authorizeUrl())
+                    } else if (legacyReady) {
+                        loadUrl(TimDefaults.MYTIM_TRAFFIC_URL)
+                    }
                 }
             },
             onRelease = { wv ->

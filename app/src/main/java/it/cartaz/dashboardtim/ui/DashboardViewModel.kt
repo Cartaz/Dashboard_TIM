@@ -827,6 +827,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         withContext(NonCancellable) {
                             if (widgetStatus.isSyncing && !SyncService.isSyncInProgress()) {
                                 widgetStatus.isSyncing = false
+                                MonthlyUsageWidgetProvider.refreshAll(app)
                             }
                             SyncScheduler.syncStartupPeriodicSchedule(app)
                         }
@@ -927,6 +928,7 @@ class DashboardViewModel(application: Application) : AndroidViewModel(applicatio
                         withContext(NonCancellable) {
                             if (widgetStatus.isSyncing && !SyncService.isSyncInProgress()) {
                                 widgetStatus.isSyncing = false
+                                MonthlyUsageWidgetProvider.refreshAll(app)
                             }
                             SyncScheduler.syncStartupPeriodicSchedule(app)
                         }

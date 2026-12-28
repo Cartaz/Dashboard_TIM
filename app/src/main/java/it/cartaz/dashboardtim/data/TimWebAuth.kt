@@ -19,7 +19,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.net.URI
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
@@ -95,30 +96,24 @@ object TimWebAuth {
         return null
     }
 
-    private fun parseHttpsUri(url: String?): URI? {
+    private fun parseHttpsUrl(url: String?): HttpUrl? {
         if (url.isNullOrBlank()) return null
-        val uri = try {
-            URI(url.trim())
-        } catch (_: Exception) {
-            return null
-        }
-        if (!uri.scheme.equals("https", ignoreCase = true)) return null
-        if (uri.host.isNullOrBlank()) return null
-        return uri
+        val parsed = url.trim().toHttpUrlOrNull() ?: return null
+        return if (parsed.isHttps) parsed else null
     }
 
     fun isLoggedInTrafficUrl(url: String?, host: String = TimDefaults.MYTIM_HOST): Boolean {
-        val uri = parseHttpsUri(url) ?: return false
-        if (!uri.host.equals(host, ignoreCase = true)) return false
-        val path = uri.path.orEmpty().lowercase()
+        val parsed = parseHttpsUrl(url) ?: return false
+        if (!parsed.host.equals(host, ignoreCase = true)) return false
+        val path = parsed.encodedPath.lowercase()
         return !path.contains("authorize/login") && !path.contains("login-token")
     }
 
     fun isLoginRedirectUrl(url: String?): Boolean {
-        val uri = parseHttpsUri(url) ?: return false
-        val h = uri.host.lowercase()
+        val parsed = parseHttpsUrl(url) ?: return false
+        val h = parsed.host.lowercase()
         if (h != "tim.it" && !h.endsWith(".tim.it")) return false
-        return uri.path.orEmpty().lowercase().contains("authorize/login")
+        return parsed.encodedPath.lowercase().contains("authorize/login")
     }
 
     /** Blocks non-http(s) schemes (like `mytim://` or `intent://`) so login stays inside WebView. */
